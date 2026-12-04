@@ -1,5 +1,6 @@
 import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
+import type { ProjectRegistryEntry } from "../types.js";
 
 export interface ManagedDockerProfile {
   composeFile: string;
@@ -23,6 +24,24 @@ export interface ManagedRepository {
 export interface ManagedRepositoriesFile {
   version: 1;
   repositories: ManagedRepository[];
+}
+
+export async function listRegisteredRepositories(configDir: string) {
+  const { repositories } = await readManagedRepositories(configDir);
+  return Promise.all(repositories.map(async repository => ({
+    ...repository,
+    available: await fs.stat(repository.root).then(stat => stat.isDirectory()).catch(() => false),
+  })));
+}
+
+function repositoryRootKey(root: string): string {
+  const resolved = path.resolve(root);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function unregisteredProjects(registry: ProjectRegistryEntry[], registered: ManagedRepository[]) {
+  const registeredRoots = new Set(registered.map(repository => repositoryRootKey(repository.root)));
+  return registry.filter(project => !registeredRoots.has(repositoryRootKey(project.root)));
 }
 
 const DIR_MODE = 0o700;
@@ -114,6 +133,10 @@ export async function readManagedProfiles(configDir: string): Promise<ManagedPro
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, python: {}, docker: {} };
     throw err;
   }
+  return parseManagedProfiles(parsed);
+}
+
+export function parseManagedProfiles(parsed: unknown): ManagedProfilesFile {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid profiles.json");
   const raw = parsed as Record<string, unknown>;
   if (raw.version !== 1) throw new Error("unsupported profiles.json version");
@@ -187,6 +210,10 @@ export async function readManagedRepositories(configDir: string): Promise<Manage
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, repositories: [] };
     throw err;
   }
+  return parseManagedRepositories(parsed);
+}
+
+export function parseManagedRepositories(parsed: unknown): ManagedRepositoriesFile {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid repositories.json");
   const raw = parsed as Record<string, unknown>;
   if (raw.version !== 1 || !Array.isArray(raw.repositories)) throw new Error("invalid repositories.json");

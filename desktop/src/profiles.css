@@ -1,0 +1,103 @@
+/* Screen 3: neutral execution environments; layout based on the actual content width. */
+.profiles-root{display:flex;flex-direction:column;gap:20px;min-width:0;width:100%;container-name:profiles;container-type:inline-size;color:light-dark(#1c2430, #e8e8e8)}
+.profiles-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:18px}
+.profiles-header-actions{display:flex;gap:9px;flex:none;flex-wrap:wrap;justify-content:flex-end}
+.profiles-icon-button:focus-visible{outline:2px solid light-dark(#66758a, #aaa);outline-offset:2px}
+.profiles-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.profiles-stats>button:disabled{cursor:wait}
+.profiles-note,.profiles-error{display:flex;gap:9px;align-items:flex-start;border:1px solid light-dark(#a3acb9, #555);border-radius:10px;background:light-dark(#f1f4f7, #292929);color:light-dark(#4f5b6b, #c6c6c6);padding:12px 14px;font-size:11px;line-height:1.6;overflow-wrap:anywhere}
+.profiles-note svg,.profiles-error svg{flex:none}
+.profiles-error{border-color:light-dark(#d49b9c, #885656);color:light-dark(#902f32, #ebcaca);background:light-dark(#fce9e9, #372b2b)}
+.profiles-layout{display:grid;grid-template-columns:minmax(275px,.85fr) minmax(380px,1.15fr);gap:14px;min-width:0}
+.profiles-list-panel,.profiles-detail-panel,.profiles-editor{background:light-dark(#ffffff, #222);border:1px solid light-dark(#d6dce4, #3e3e3e);border-radius:14px;min-width:0}
+.profiles-panel-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:20px 21px 14px}
+.profiles-panel-heading h2{font-size:15px;font-weight:650;margin:0;color:light-dark(#1c2430, #eee)}
+.profiles-list-panel{display:flex;flex-direction:column}
+.profiles-items{flex:1 1 202px;height:202px;min-height:202px;display:flex;flex-direction:column;gap:5px;padding:0 11px;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
+.profiles-items:focus-visible{outline:1px solid light-dark(#66758a, #999);outline-offset:-2px;border-radius:8px}
+.profiles-item-name{min-width:0;flex:1}
+.profiles-item-name strong{font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.profiles-item-name small{display:block;font-size:10px;margin-top:5px;color:light-dark(#4f5b6b, #aaa);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.profiles-item>svg:last-child{flex:none;color:light-dark(#4f5b6b, #999)}
+.profiles-empty{height:100%;min-height:0;padding:20px 14px;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:9px;font-size:11px;text-align:center;color:light-dark(#4f5b6b, #aaa);line-height:1.6}
+.profiles-empty svg{color:light-dark(#4f5b6b, #aaa)}
+.profiles-empty strong{font-size:12px;color:light-dark(#1c2430, #ddd)}
+.profiles-inspector-empty{min-height:280px}
+.profiles-detail-panel{padding-bottom:18px}
+.profiles-detail-panel .profiles-panel-heading{align-items:flex-start}
+.profiles-detail-panel .profiles-panel-heading .profiles-button{min-height:36px;padding:8px 10px}
+.profiles-selected{display:flex;gap:12px;align-items:center;padding:9px 21px 18px;border-bottom:1px solid light-dark(#d6dce4, #3e3e3e)}
+.profiles-selected-icon{display:grid;place-items:center;width:40px;height:40px;background:light-dark(#e6ebf1, #373737);border:1px solid light-dark(#a3acb9, #545454);border-radius:10px;flex:none}
+.profiles-selected h3{font-size:16px;font-weight:650;line-height:1.4;color:light-dark(#1c2430, #eee)}
+.profiles-selected p{margin-top:5px;font-size:11px;color:light-dark(#4f5b6b, #aaa)}
+.profiles-settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:11px;margin:18px 20px 0}
+.profiles-kind-panel{display:flex;flex-direction:column;align-items:stretch;gap:11px;background:light-dark(#f1f4f7, #2b2b2b);border:1px solid light-dark(#d6dce4, #444);border-radius:11px;padding:14px;min-width:0}
+.profiles-kind-title{display:flex;align-items:center;gap:8px;min-width:0}
+.profiles-kind-title strong{font-size:12px;font-weight:650;color:light-dark(#1c2430, #eee);flex:1}
+.profiles-kind-title span{font-size:10px;border:1px solid light-dark(#a3acb9, #565656);border-radius:16px;padding:4px 7px;white-space:nowrap;color:light-dark(#4f5b6b, #bbb)}
+.profiles-field-label{font-size:10px;font-weight:600;color:light-dark(#4f5b6b, #aaa)}
+.profiles-path{padding:10px 11px;background:light-dark(#f4f6f9, #1c1c1c);border:1px solid light-dark(#d6dce4, #424242);border-radius:8px;min-height:42px;font-size:11px;line-height:1.55;color:light-dark(#1c2430, #e4e4e4);overflow-wrap:anywhere;word-break:break-all}
+.profiles-inline{font-size:10px;color:light-dark(#4f5b6b, #aaa);line-height:1.7;overflow-wrap:anywhere}
+.profiles-inline strong{color:light-dark(#1c2430, #ddd);font-weight:600}
+.profiles-card-actions{display:flex;gap:7px;margin-top:auto}
+.profiles-card-actions .profiles-button{flex:1;min-width:0;padding:8px 9px}
+.profiles-full{width:100%;margin-top:auto}
+.profiles-test-result{display:flex;flex-direction:column;gap:8px;background:light-dark(#f1f4f7, #292929);border:1px solid light-dark(#a3acb9, #515151);border-radius:10px;padding:14px;margin:19px 20px 0}
+.profiles-test-result>div{display:flex;align-items:center;gap:8px}
+.profiles-test-result strong{font-size:12px;font-weight:650}
+.profiles-test-result p{color:light-dark(#4f5b6b, #bbb);font-size:11px;line-height:1.65;overflow-wrap:anywhere}
+.profiles-remove-confirm{display:flex;flex-direction:column;gap:11px;background:light-dark(#f1f4f7, #312727);border:1px solid light-dark(#d49b9c, #725252);border-radius:10px;padding:13px}
+.profiles-remove-confirm strong{font-size:12px;color:light-dark(#902f32, #f0cbcb)}
+.profiles-remove-confirm p{font-size:11px;line-height:1.6;color:light-dark(#902f32, #dfcaca)}
+.profiles-remove-confirm input{width:100%;min-height:39px;border:1px solid light-dark(#d49b9c, #775858);border-radius:8px;background:light-dark(#f4f6f9, #211b1b);color:light-dark(#1c2430, #fff);padding:9px;font-size:12px}
+.profiles-form-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:5px}
+.profiles-form-actions .profiles-button{min-width:120px}
+.profiles-editor{padding-bottom:19px}
+.profiles-icon-button{width:34px;height:34px;display:grid;place-items:center;background:light-dark(#e6ebf1, #323232);border:1px solid light-dark(#a3acb9, #515151);border-radius:8px;color:light-dark(#1c2430, #ddd)}
+.profiles-tabs{display:flex;gap:8px;margin:3px 21px 17px}
+.profiles-tabs button{display:flex;justify-content:center;align-items:center;gap:7px;min-width:120px;min-height:36px;background:light-dark(#f1f4f7, #2b2b2b);border:1px solid light-dark(#a3acb9, #4c4c4c);border-radius:9px;color:light-dark(#4f5b6b, #ccc);padding:8px 13px;font-size:12px}
+.profiles-tabs button.active{background:light-dark(#27364a, #e8e8e8);border-color:light-dark(#66758a, #e8e8e8);color:light-dark(#ffffff, #222);font-weight:650}
+.profiles-form{display:flex;flex-direction:column;gap:12px;padding:0 21px}
+.profiles-form label,.profiles-form-field{display:flex;flex-direction:column;gap:8px;font-size:11px;font-weight:600;color:light-dark(#1c2430, #d5d5d5)}
+.profiles-form input{height:40px;border-radius:8px;border:1px solid light-dark(#a3acb9, #545454);color:light-dark(#1c2430, #eee);background:light-dark(#f4f6f9, #1a1a1a);padding:9px 11px;outline:none;min-width:0;font-size:12px}
+.profiles-form input:focus{border-color:light-dark(#66758a, #a1a1a1)}
+.profiles-hint{font-size:11px;line-height:1.65;color:light-dark(#4f5b6b, #a9a9a9)}
+.profiles-form-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.profiles-loading{display:flex;gap:9px;align-items:center;padding:9px 20px}
+.profiles-detail-panel>.profiles-error{margin:12px 20px 0}
+.profiles-spinning{animation:profiles-spin 1s linear infinite}
+@keyframes profiles-spin{to{transform:rotate(360deg)}}
+
+
+.profiles-content{display:flex;flex-direction:column;gap:20px;min-width:0}
+
+/* Profile inspector presents only the selected kind; do not make an unconfigured
+   Python/Docker type consume an equal-sized detail card. */
+.profiles-main-runtime{margin:18px 20px 0;min-width:0}
+.profiles-kind-focused{gap:14px;padding:19px;min-width:0}
+.profiles-kind-focused .profiles-kind-title strong{font-size:14px}
+.profiles-detail-field{display:flex;flex-direction:column;gap:9px;min-width:0}
+.profiles-kind-focused .profiles-path{display:block;width:100%;min-width:0}
+.profiles-kind-description{font-size:11px;line-height:1.7;color:light-dark(#4f5b6b, #aaa);word-break:keep-all}
+.profiles-kind-focused .profiles-card-actions{margin-top:4px}
+.profiles-docker-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.profiles-docker-fields>div{display:flex;flex-direction:column;gap:6px;padding:11px 12px;background:light-dark(#ffffff, #242424);border:1px solid light-dark(#d6dce4, #464646);border-radius:8px;min-width:0}
+.profiles-docker-fields span{font-size:10px;color:light-dark(#4f5b6b, #aaa)}
+.profiles-docker-fields strong{font-size:11px;color:light-dark(#1c2430, #ddd);font-weight:600;line-height:1.6;overflow-wrap:anywhere}
+@container profiles (max-width:620px){.profiles-docker-fields{grid-template-columns:1fr}.profiles-card-actions{flex-wrap:wrap}}
+
+@container profiles (max-width:1000px){.profiles-layout{grid-template-columns:1fr}.profiles-settings-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container profiles (max-width:460px){.profiles-form-grid,.profiles-settings-grid{grid-template-columns:1fr}}
+
+/* Native modal dialogs isolate keyboard focus and preserve the underlying list. */
+.profiles-modal{position:fixed;inset:0;margin:auto;width:min(560px,calc(100vw - 40px));max-height:calc(100vh - 48px);overflow:auto;border:1px solid light-dark(#a3acb9, #555);border-radius:14px;background:light-dark(#ffffff, #222);color:light-dark(#1c2430, #eee);padding:0 0 22px;box-shadow:0 24px 80px #0008}
+.profiles-modal::backdrop{background:#0009;backdrop-filter:blur(2px)}
+.profiles-modal.compact{width:min(440px,calc(100vw - 40px))}
+.profiles-modal .profiles-panel-heading{padding:22px 24px 20px}
+.profiles-modal .profiles-form{padding:0 24px;gap:18px}
+.profiles-modal .profiles-form-actions{margin-top:8px;align-items:center}
+.profiles-editing-name,.profiles-label-help,.profiles-inspect-actions{display:flex;align-items:center;gap:8px}
+.profiles-editing-name{font-size:14px;color:light-dark(#1c2430, #ddd)}
+.profiles-path-input{display:flex;gap:8px}
+.profiles-path-input input{flex:1;width:0}
+@media(max-width:520px){.profiles-modal .profiles-form-grid{grid-template-columns:1fr}.profiles-modal .profiles-form-actions .profiles-button{min-width:90px}}

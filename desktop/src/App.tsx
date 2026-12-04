@@ -1,18 +1,30 @@
+import appLogo from "./app-logo.svg";
 import {
-  Activity, ArrowUpRight, Check, ChevronRight, CircleAlert, CircleHelp,
-  Clipboard, Clock3, Code2, Copy, ExternalLink, FolderCode, Gauge,
-  HardDrive, LayoutDashboard, LockKeyhole, PlugZap, RefreshCcw,
-  Settings2, ShieldCheck, TerminalSquare, Wifi, WifiOff
+  Activity, ChevronRight,
+  FileText, FolderCode, Layers, LayoutDashboard, PlugZap,
+  Play, RefreshCcw, RotateCw, Settings2, Square, TerminalSquare
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { checkRuntime, inspectInstalledCli, inspectInstalledCliLogs, inspectPublicTunnel, manageOwnedCli, inspectOwnedPublicTunnelHealth, inspectOwnedCatalog, unregisterOwnedRepository, pickOwnedRepositoryFolder, registerOwnedPickedRepository, cancelOwnedPickedRepository, closePreviewWindow, closePreviewWithOwnedMcp, hidePreviewWindow, openTrustedLink, isNativeApp, inspectPreviewAutostart, setPreviewAutostart, type PreviewStartupInspection, type CliInspection, type CliLogPreview, type CliLogComponent, type ManagedAction, type ManagedResult, type CatalogInspection, type PickedRepositoryFolder, type PublicTunnelHealth, type RuntimeHealth, type TrustedLink } from "./runtime";
-import { ManagementControls, LegacyConnectionControls, LegacyDiagnosticsControls, LegacySettingsControls } from "./LegacyControls";
-import { CliParityPanel } from "./CliParityPanel";
-import { MigrationPreflight } from "./MigrationPreflight";
-import { inspectLegacyMigration, saveLegacySettingsSnapshot, inspectCredentialBackup, createCredentialBackup, rehearseCredentialRestore, type LegacyMigrationReport, type CredentialBackupReport, type RestoreRehearsalReport } from "./runtime";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { readThemePreference, saveThemePreference } from "./theme";
+import { listen } from "@tauri-apps/api/event";
+import { manageOwnedCli, setOwnedPort, copyOwnedOwnerToken, registerOwnedOwnerToken, inspectOwnedPublicTunnelHealth, inspectOwnedCatalog, unregisterOwnedRepository, pickOwnedRepositoryFolder, registerOwnedPickedRepository, cancelOwnedPickedRepository, closePreviewWithOwnedMcp, hidePreviewWindow, isNativeApp, inspectPreviewAutostart, setPreviewAutostart, type PreviewStartupInspection, type ManagedAction, type ManagedResult, type CatalogInspection, type PickedRepositoryFolder, type PublicTunnelHealth } from "./runtime";
+import { SettingsScreen } from "./SettingsScreen";
+import { previewOwnedConfigImport, updateTrayMcpMenu, type ConfigImportPreview } from "./runtime";
+import { DiagnosticsScreen } from "./DiagnosticsScreen";
+import { ConnectionsSecurityScreen } from "./ConnectionsSecurityScreen";
+import { OwnerTokenRotationDialog } from "./OwnerTokenRotationDialog";
+import { CliConsole } from "./CliConsole";
+import { Dashboard } from "./Dashboard";
+import { ProjectsScreen } from "./ProjectsScreen";
+import { ProfilesScreen } from "./ProfilesScreen";
+import { JobsScreen } from "./JobsScreen";
+import type { ScreenRefreshHandle } from "./screen-refresh";
+import { Toast, type AppToast } from "./Toast";
+import { DEFAULT_REFRESH_SECONDS, REFRESH_INTERVALS, startAction, storedPublicPreference } from "./dashboard-state";
+import { DEFAULT_HEALTH_PORT, parseUiPort, storedAutoRefresh } from "./ui-preferences";
 
-type Screen = "overview" | "manage" | "cli" | "connections" | "diagnostics" | "settings";
-type ActivityEntry = { time: string; message: string; online: boolean };
+type Screen = "overview" | "projects" | "profiles" | "connections" | "jobs" | "cli" | "diagnostics" | "settings";
 
 /** Rust/Tauri invoke rejects with a plain string, not necessarily an Error. */
 function nativeFailureMessage(error: unknown, fallback: string): string {
@@ -21,58 +33,65 @@ function nativeFailureMessage(error: unknown, fallback: string): string {
 }
 
 function loadPort(): number {
-  try {
-    const raw = Number.parseInt(localStorage.getItem("c2c.desktop.health-port") || "7979", 10);
-    return Number.isInteger(raw) && raw > 0 && raw <= 65535 ? raw : 7979;
-  } catch {
-    return 7979;
-  }
+  return DEFAULT_HEALTH_PORT;
 }
 function loadAutoRefresh(): boolean {
-  try { return localStorage.getItem("c2c.desktop.autorefresh") !== "false"; }
+  try { return storedAutoRefresh(localStorage.getItem("c2c.desktop.autorefresh")); }
   catch { return true; }
 }
-function timeLabel(): string {
-  return new Intl.DateTimeFormat("ko-KR", { hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(new Date());
+function loadRefreshSeconds(): number {
+  try {
+    const value = Number(localStorage.getItem("c2c.desktop.refresh-seconds"));
+    return REFRESH_INTERVALS.find(seconds => seconds === value) ?? DEFAULT_REFRESH_SECONDS;
+  } catch { return DEFAULT_REFRESH_SECONDS; }
 }
 
+function loadPublicPreference(): boolean {
+  try { return storedPublicPreference(localStorage.getItem("c2c.desktop.public-preferred")); }
+  catch { return false; }
+}
 const NAV: { name: Screen; label: string; icon: typeof LayoutDashboard }[] = [
-  { name: "overview", label: "개요", icon: LayoutDashboard },
-  { name: "manage", label: "관리", icon: TerminalSquare },
-  { name: "cli", label: "CLI", icon: TerminalSquare },
+  { name: "overview", label: "대시보드", icon: LayoutDashboard },
   { name: "connections", label: "연결", icon: PlugZap },
-  { name: "diagnostics", label: "진단", icon: Activity },
+  { name: "projects", label: "프로젝트", icon: FolderCode },
+  { name: "profiles", label: "실행 환경", icon: Layers },
+  { name: "jobs", label: "작업", icon: FileText },
+  { name: "cli", label: "CLI", icon: TerminalSquare },
+  { name: "diagnostics", label: "진단·로그", icon: Activity },
   { name: "settings", label: "설정", icon: Settings2 }
 ];
 
 function App() {
   const native = isNativeApp();
+  const [theme, setTheme] = useState(readThemePreference);
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    saveThemePreference(theme);
+    if (native) {
+      void getCurrentWindow().setTheme(theme === "system" ? null : theme)
+        .catch(error => console.warn("Could not update the window theme", error));
+    }
+  }, [native, theme]);
   const [screen, setScreen] = useState<Screen>("overview");
+  const [refreshBusy, setRefreshBusy] = useState(false);
+  const [screenWaiting, setScreenWaiting] = useState<Partial<Record<Screen, boolean>>>({});
   const [port, setPort] = useState(loadPort);
-  const [draftPort, setDraftPort] = useState(String(loadPort()));
   const [autoRefresh, setAutoRefresh] = useState(loadAutoRefresh);
-  const [status, setStatus] = useState<RuntimeHealth | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [cliChecking, setCliChecking] = useState(false);
-  const [cliInspection, setCliInspection] = useState<CliInspection | null>(null);
-  const [tunnelHealth, setTunnelHealth] = useState<PublicTunnelHealth | null>(null);
-  const [tunnelChecking, setTunnelChecking] = useState(false);
-  const [tunnelNotice, setTunnelNotice] = useState("");
-  const [logResult, setLogResult] = useState<CliLogPreview | null>(null);
-  const [logsChecking, setLogsChecking] = useState(false);
-  const [publicCopied, setPublicCopied] = useState(false);
+  const [refreshSeconds, setRefreshSeconds] = useState(loadRefreshSeconds);
+  const [publicPreferred, setPublicPreferred] = useState(loadPublicPreference);
+  const [toast, setToast] = useState<AppToast | null>(null);
   const [exitError, setExitError] = useState("");
   const [exitBusy, setExitBusy] = useState(false);
   const [trayError, setTrayError] = useState("");
-  const [linkError, setLinkError] = useState("");
   const [owned, setOwned] = useState<ManagedResult | null>(null);
   const [ownedBusy, setOwnedBusy] = useState(false);
   const [ownedError, setOwnedError] = useState("");
   const [ownedToken, setOwnedToken] = useState<string | null>(null);
-  const [ownedUrlNotice, setOwnedUrlNotice] = useState("");
+  const [rotationDialogOpen, setRotationDialogOpen] = useState(false);
   const [ownedPublicHealth, setOwnedPublicHealth] = useState<PublicTunnelHealth | null>(null);
   const [ownedPublicChecking, setOwnedPublicChecking] = useState(false);
   const [catalog, setCatalog] = useState<CatalogInspection | null>(null);
+  const [consoleBackupPreview, setConsoleBackupPreview] = useState<ConfigImportPreview | null>(null);
   const [catalogBusy, setCatalogBusy] = useState(false);
   const [catalogError, setCatalogError] = useState("");
   const [pickedFolder, setPickedFolder] = useState<PickedRepositoryFolder | null>(null);
@@ -86,50 +105,156 @@ function App() {
   const [unregisterBusy, setUnregisterBusy] = useState(false);
   const [unregisterError, setUnregisterError] = useState("");
   const [unregisterNotice, setUnregisterNotice] = useState("");
-  const [migrationReport, setMigrationReport] = useState<LegacyMigrationReport | null>(null);
-  const [migrationBusy, setMigrationBusy] = useState(false);
-  const [migrationError, setMigrationError] = useState("");
-  const [credentialBackup, setCredentialBackup] = useState<CredentialBackupReport | null>(null);
-  const [backupBusy, setBackupBusy] = useState(false);
-  const [backupError, setBackupError] = useState("");
-  const [rehearsal, setRehearsal] = useState<RestoreRehearsalReport | null>(null);
-  const [rehearsalBusy, setRehearsalBusy] = useState(false);
-  const [rehearsalError, setRehearsalError] = useState("");
-  const [history, setHistory] = useState<ActivityEntry[]>([]);
-  const [copied, setCopied] = useState(false);
-  const [settingError, setSettingError] = useState("");
-  const [settingsNotice, setSettingsNotice] = useState("");
+  const [portBusy, setPortBusy] = useState(false);
   const [previewStartup, setPreviewStartup] = useState<PreviewStartupInspection | null>(null);
   const [startupBusy, setStartupBusy] = useState(false);
   const [startupError, setStartupError] = useState("");
-  const requestCounter = useRef(0);
-  const tunnelBusy = useRef(false);
-  const lastTunnel = useRef<PublicTunnelHealth | null>(null);
+  const publicProbeRequest = useRef<Promise<PublicTunnelHealth> | null>(null);
+  const toastId = useRef(0);
+  const statusRequest = useRef<Promise<void> | null>(null);
+  const statusGeneration = useRef(0);
+  const catalogRequest = useRef<Promise<void> | null>(null);
+  const catalogLastRead = useRef(0);
+  const refreshing = useRef(false);
+  const dashboardRef = useRef<ScreenRefreshHandle | null>(null);
+  const jobsScreenRef = useRef<ScreenRefreshHandle | null>(null);
+  const diagnosticsScreenRef = useRef<ScreenRefreshHandle | null>(null);
+  const cliScreenRef = useRef<ScreenRefreshHandle | null>(null);
+  const pageScrollRef = useRef<HTMLDivElement>(null);
 
-  const runCheck = useCallback(async () => {
-    const current = ++requestCounter.current;
-    setChecking(true);
-    try {
-      const next = await checkRuntime(port);
-      if (current !== requestCounter.current) return;
-      setStatus(next);
-      setHistory(prev => [
-        { time: timeLabel(), message: next.details, online: next.online },
-        ...prev
-      ].slice(0, 12));
-    } catch (error) {
-      if (current !== requestCounter.current) return;
-      const detail = error instanceof Error ? error.message : String(error);
-      setStatus({ online: false, port, service: "ChatGPT To Codex",
-        endpoint: "http://127.0.0.1:" + port + "/mcp",
-        details: "검사 실패: " + detail });
-      setHistory(prev => [{ time: timeLabel(), message: "상태 확인 중 오류", online: false }, ...prev].slice(0, 12));
-    } finally {
-      if (current === requestCounter.current) setChecking(false);
+  useEffect(() => {
+    const page = pageScrollRef.current;
+    if (!page) return;
+
+    const scrollRegions = ".projects-entries, .profiles-items, .jobs-items, .jobs-logs pre, " +
+      ".cli-terminal-transcript, .diag-output, .legacy-log-viewer pre, textarea";
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const motions = new Map<Element, { from: number; to: number; started: number }>();
+    let frame = 0;
+    let activeRegion: Element | undefined;
+
+    function stopMotion() {
+      cancelAnimationFrame(frame);
+      frame = 0;
+      motions.clear();
+      activeRegion = undefined;
     }
-  }, [port]);
 
-  useEffect(() => { void runCheck(); return () => { requestCounter.current += 1; }; }, [runCheck]);
+    function animateScroll(now: number) {
+      frame = 0;
+      for (const [region, motion] of motions) {
+        if (!region.isConnected) {
+          motions.delete(region);
+          continue;
+        }
+        const progress = Math.min(1, Math.max(0, (now - motion.started) / 90));
+        const eased = 1 - (1 - progress) ** 3;
+        region.scrollTop = motion.from + (motion.to - motion.from) * eased;
+        if (progress === 1) motions.delete(region);
+      }
+      if (motions.size > 0) frame = requestAnimationFrame(animateScroll);
+    }
+
+    function queueScroll(region: Element, delta: number) {
+      const from = region.scrollTop;
+      const limit = Math.max(0, region.scrollHeight - region.clientHeight);
+      const planned = motions.get(region)?.to ?? from;
+      const start = Math.max(0, Math.min(limit, planned));
+      const to = Math.max(0, Math.min(limit, start + delta));
+      if (to === start) return delta;
+
+      if (reducedMotion.matches) {
+        motions.delete(region);
+        region.scrollTop = to;
+      } else {
+        motions.set(region, { from, to, started: performance.now() });
+        if (!frame) frame = requestAnimationFrame(animateScroll);
+      }
+      return delta - (to - start);
+    }
+
+    function scrollRegion(target: Element) {
+      const region = target.closest(scrollRegions);
+      return region && page?.contains(region) && region.scrollHeight > region.clientHeight ? region : page;
+    }
+
+    function scrollUnderPointer(event: WheelEvent) {
+      const { deltaY, deltaX, deltaMode } = event;
+      if (!page || !event.cancelable || event.defaultPrevented ||
+        event.ctrlKey || event.shiftKey || Math.abs(deltaY) <= Math.abs(deltaX) ||
+        !(event.target instanceof Element) || event.target.closest("dialog")) return;
+
+      const underPointer = document.elementFromPoint(event.clientX, event.clientY);
+      if (!underPointer || !page.contains(underPointer) || underPointer.closest("dialog")) return;
+      const region = scrollRegion(underPointer);
+      if (!region) return;
+      // Route both page and list wheel input here so a native page scroll
+      // cannot remain latched while the pointer moves into a list.
+      event.preventDefault();
+      const unit = deltaMode === WheelEvent.DOM_DELTA_PAGE ? region.clientHeight :
+        deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : 1;
+      if (activeRegion !== region) {
+        stopMotion();
+        activeRegion = region;
+      }
+      const remainder = queueScroll(region, deltaY * unit);
+      if (region !== page && remainder !== 0) queueScroll(page, remainder);
+    }
+
+    page.addEventListener("wheel", scrollUnderPointer, { passive: false });
+    page.addEventListener("pointerdown", stopMotion);
+    page.addEventListener("keydown", stopMotion);
+    return () => {
+      stopMotion();
+      page.removeEventListener("wheel", scrollUnderPointer);
+      page.removeEventListener("pointerdown", stopMotion);
+      page.removeEventListener("keydown", stopMotion);
+    };
+  }, [screen]);
+  const reportScreenWaiting = useCallback((name: Screen, waiting: boolean) => {
+    setScreenWaiting(previous => previous[name] === waiting ? previous : { ...previous, [name]: waiting });
+  }, []);
+  const screenWaitingHandlers = useMemo(() => ({
+    projects: (waiting: boolean) => reportScreenWaiting("projects", waiting),
+    profiles: (waiting: boolean) => reportScreenWaiting("profiles", waiting),
+    connections: (waiting: boolean) => reportScreenWaiting("connections", waiting),
+    jobs: (waiting: boolean) => reportScreenWaiting("jobs", waiting),
+    cli: (waiting: boolean) => reportScreenWaiting("cli", waiting),
+    diagnostics: (waiting: boolean) => reportScreenWaiting("diagnostics", waiting)
+  }), [reportScreenWaiting]);
+  const uiWaiting = refreshBusy || ownedBusy || catalogBusy || exitBusy || portBusy ||
+    folderBusy || unregisterBusy || startupBusy || ownedPublicChecking || screenWaiting[screen] === true;
+  const serverStatus = !native ? "웹 미리보기" : ownedBusy ? "서버 확인 중" :
+    !owned?.available ? "서버 상태 미확인" : owned.running ? "서버 켜짐" : "서버 꺼짐";
+  const notify = useCallback((message: string, tone: "info" | "error" = "info") => {
+    setToast({ id: ++toastId.current, message, tone });
+  }, []);
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3600);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+  useEffect(() => {
+    if (!native) return;
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+    void listen("c2c:tray-exit-started", () => {
+      setScreen("settings");
+      setExitError("");
+      setExitBusy(true);
+    }).then(dispose => {
+      if (active) unlisteners.push(dispose); else dispose();
+    }).catch(() => {});
+    void listen<string>("c2c:tray-exit-error", event => {
+      setExitBusy(false);
+      setExitError(event.payload);
+      notify(event.payload, "error");
+    }).then(dispose => {
+      if (active) unlisteners.push(dispose); else dispose();
+    }).catch(() => {});
+    return () => { active = false; unlisteners.forEach(dispose => dispose()); };
+  }, [native, notify]);
+
   useEffect(() => {
     if (!native) return;
     void inspectPreviewAutostart().then(setPreviewStartup).catch(() => {
@@ -149,30 +274,43 @@ function App() {
       setStartupBusy(false);
     }
   };
-  useEffect(() => {
-    if (!autoRefresh || !native) return;
-    const interval = setInterval(() => { void runCheck(); }, 10_000);
-    return () => clearInterval(interval);
-  }, [autoRefresh, native, runCheck]);
+  const refreshPreviewStartup = async () => {
+    if (!native || startupBusy) return;
+    setStartupBusy(true);
+    setStartupError("");
+    try {
+      setPreviewStartup(await inspectPreviewAutostart());
+    } catch (error) {
+      setStartupError(nativeFailureMessage(error, "자동 시작 상태 조회에 실패했습니다."));
+    } finally {
+      setStartupBusy(false);
+    }
+  };
 
 
-  const runOwnedAction = useCallback(async (action: ManagedAction) => {
-    if (action === "start-public" && !window.confirm(
-      "Tauri 전용 MCP를 Cloudflare Quick Tunnel로 외부에 공개할까요?\\n\\n별도 18797 인스턴스만 사용하며 기존 WinForms/7979는 변경하지 않습니다. 공개 주소는 재시작 때 변경될 수 있고, 연결에는 인증 승인이 필요합니다."
+  const runOwnedAction = useCallback(async (action: ManagedAction, confirmedRotation = false, publicStartFromTray = false) => {
+    if (((action === "start-public" && !publicStartFromTray) || action === "public-on") && !window.confirm(
+      "MCP를 Cloudflare 터널로 외부에 공개할까요?\n\n임시 주소는 재시작 때 변경될 수 있으며, 연결에는 OAuth 인증 승인이 필요합니다."
     )) return;
     if (action === "rotate-token") {
-      const confirmation = window.prompt(
-        "Tauri 전용 Owner Token을 새로 발급할까요?\\n\\n기존 Token을 복구할 수 없으며, 기존 OAuth 승인이 모두 무효화돼 ChatGPT를 다시 연결해야 합니다.\\n\\n전용 MCP를 중지한 상태에서만 가능합니다. 진행하려면 '재발급'을 입력하세요."
-      );
-      if (confirmation !== "재발급") return;
+      if (!confirmedRotation) {
+        setOwnedError("");
+        setRotationDialogOpen(true);
+        return;
+      }
+      // Only the app's typed-acknowledgement dialog passes confirmedRotation.
+      // Native Rust independently enforces fully stopped instance ownership.
       setOwnedToken(null);
       setOwnedPublicHealth(null);
     }
-    setOwnedBusy(true);
+    // A delayed status result must never overwrite a newer start/stop/port
+    // mutation. It remains a view of the canonical CLI response only.
+    const generation = action === "status" ? statusGeneration.current : ++statusGeneration.current;
+    if (action !== "status") setOwnedBusy(true);
     setOwnedError("");
-    setOwnedUrlNotice("");
     try {
       const next = await manageOwnedCli(action);
+      if (action === "status" && generation !== statusGeneration.current) return;
       setOwnedPublicHealth(previous =>
         previous?.endpoint && previous.endpoint === next.publicConnector ? previous : null);
       if (next.oneTimeOwnerToken) {
@@ -181,33 +319,98 @@ function App() {
       } else {
         setOwned(next);
       }
+      setPort(next.port);
+      if (action === "rotate-token") setRotationDialogOpen(false);
+      if (action !== "status") {
+        const labels: Record<ManagedAction, string> = {
+          status: "상태 조회", prepare: "MCP 준비", "rotate-token": "토큰 재발급",
+          start: "MCP 시작", "start-public": "MCP 시작",
+          "public-on": "외부 공개 시작", "public-off": "외부 공개 중지",
+          stop: "MCP 중지", restart: "MCP 재시작"
+        };
+        notify(labels[action] + " 완료" + ((action === "start-public" || action === "public-on") ? " · 외부 HTTPS 확인 중" : ""));
+      }
     } catch (error) {
-      setOwnedError(nativeFailureMessage(error, "전용 CLI 작업에 실패했습니다."));
+      if (action === "status" && generation !== statusGeneration.current) return;
+      const message = nativeFailureMessage(error, "전용 CLI 작업에 실패했습니다.");
+      setOwnedError(message);
+      if (action !== "status") notify(message, "error");
     } finally {
-      setOwnedBusy(false);
+      if (action !== "status") setOwnedBusy(false);
     }
-  }, []);
+  }, [notify]);
 
-  const refreshCatalog = useCallback(async () => {
+  const trayActionPending = useRef(false);
+  const handleTrayMcpAction = useEffectEvent(async (action: "start" | "start-public" | "stop" | "restart") => {
+    if (uiWaiting || trayActionPending.current) return;
+    if (action === "start" || action === "start-public") {
+      if (owned?.running || !owned?.ready ||
+        action !== startAction(publicPreferred) || (action === "start-public" && !owned.tunnelCapable)) return;
+    } else if (!owned?.running) return;
+
+    trayActionPending.current = true;
+    try {
+      // The tray labels a public start explicitly, so that menu selection is consent.
+      await runOwnedAction(action, false, action === "start-public");
+    } finally {
+      trayActionPending.current = false;
+    }
+  });
+
+  useEffect(() => {
+    if (!native) return;
+    let active = true;
+    let dispose: (() => void) | undefined;
+    void listen<"start" | "start-public" | "stop" | "restart">("c2c:tray-mcp-action", event => {
+      if (active) void handleTrayMcpAction(event.payload);
+    }).then(unlisten => {
+      if (active) dispose = unlisten; else unlisten();
+    }).catch(() => {});
+    return () => { active = false; dispose?.(); };
+  }, [native]);
+
+  useEffect(() => {
+    if (!native) return;
+    const canStart = owned?.ready === true && (!publicPreferred || owned.tunnelCapable);
+    void updateTrayMcpMenu(owned?.running === true, canStart, uiWaiting, publicPreferred).catch(() => {});
+  }, [native, owned, uiWaiting, publicPreferred]);
+
+  const refreshOwnedStatus = useCallback(async () => {
+    if (statusRequest.current) return statusRequest.current;
+    const task = runOwnedAction("status");
+    statusRequest.current = task;
+    try { await task; } finally { statusRequest.current = null; }
+  }, [runOwnedAction]);
+
+  const refreshCatalog = useCallback(async (force = true) => {
+    if (!force && catalogLastRead.current && Date.now() - catalogLastRead.current < 3000) return;
+    if (catalogRequest.current) return catalogRequest.current;
+    const task = (async () => {
     setCatalogBusy(true);
     setCatalogError("");
     try {
       const updated = await inspectOwnedCatalog();
       setCatalog(updated);
+      if (updated.available) catalogLastRead.current = Date.now();
     } catch (error) {
       setCatalog(null);
       setCatalogError(error instanceof Error ? error.message : "프로젝트/프로필 조회에 실패했습니다.");
     } finally {
       setCatalogBusy(false);
     }
+    })();
+    catalogRequest.current = task;
+    try { await task; } finally { catalogRequest.current = null; }
   }, []);
 
   useEffect(() => {
-    if (screen === "manage") {
-      void runOwnedAction("status");
-      void refreshCatalog();
+    if (screen === "overview" || screen === "connections" || screen === "settings") {
+      void refreshOwnedStatus();
     }
-  }, [screen, runOwnedAction, refreshCatalog]);
+    if (screen === "overview" || screen === "projects" || screen === "profiles") {
+      void refreshCatalog(false);
+    }
+  }, [screen, refreshOwnedStatus, refreshCatalog]);
 
   async function browseOwnedFolder() {
     if (owned?.running || ownedBusy || folderBusy || unregisterBusy || unregisterTarget !== null) return;
@@ -254,7 +457,7 @@ function App() {
       return;
     }
     if (!window.confirm(
-      `다음 폴더를 Tauri 전용 프로젝트로 등록할까요?\n\n경로: ${choice.path}\n이름: ${name}\nID: ${id}\n\n기존 WinForms/7979는 변경되지 않으며 등록만 하고 서버를 시작하지 않습니다.`
+      `다음 폴더를 프로젝트로 등록할까요?\n\n경로: ${choice.path}\n이름: ${name}\nID: ${id}\n\n등록만 진행하며 MCP 서버는 시작하지 않습니다.`
     )) return;
     setFolderBusy(true);
     setFolderError("");
@@ -264,6 +467,7 @@ function App() {
       setPickedFolder(null);
       await refreshCatalog();
       setFolderNotice(`"${name}"(${id}) 프로젝트를 Tauri 전용 목록에 등록했습니다. 이제 ChatGPT에서 projectId로 사용할 수 있습니다.`);
+      notify(`프로젝트 "${name}" 등록 완료`);
     } catch (error) {
       setFolderError(nativeFailureMessage(error, "프로젝트 등록에 실패했습니다."));
       await refreshCatalog();
@@ -302,6 +506,7 @@ function App() {
       setUnregisterTyped("");
       await refreshCatalog();
       setUnregisterNotice(`"${id}"의 Tauri 전용 등록을 해제했습니다. 실제 프로젝트 폴더와 파일은 삭제하지 않았습니다.`);
+      notify(`프로젝트 "${id}" 등록 해제 완료 · 실제 폴더는 유지됩니다.`);
     } catch (error) {
       setUnregisterError(nativeFailureMessage(error, "프로젝트 등록 해제에 실패했습니다."));
       await refreshCatalog();
@@ -310,17 +515,76 @@ function App() {
     }
   }
 
-  async function checkOwnedPublicHealth() {
-    if (ownedPublicChecking) return;
-    setOwnedPublicChecking(true);
-    setOwnedUrlNotice("");
+  const checkOwnedPublicHealth = useCallback((): Promise<PublicTunnelHealth> => {
+    // A manual refresh joins the in-flight 30s/focus public HTTPS probe,
+    // so the topbar cannot stop spinning while that native check is pending.
+    if (publicProbeRequest.current) return publicProbeRequest.current;
+    const request = (async () => {
+      setOwnedPublicChecking(true);
+      try {
+        const result = await inspectOwnedPublicTunnelHealth();
+        setOwnedPublicHealth(result);
+        return result;
+      } catch (error) {
+        const result: PublicTunnelHealth = { state: "unavailable", endpoint: null,
+          details: nativeFailureMessage(error, "Tauri 전용 외부 연결 확인에 실패했습니다.") };
+        setOwnedPublicHealth(result);
+        return result;
+      } finally {
+        setOwnedPublicChecking(false);
+      }
+    })();
+    publicProbeRequest.current = request;
+    void request.finally(() => {
+      if (publicProbeRequest.current === request) publicProbeRequest.current = null;
+    });
+    return request;
+  }, []);
+
+  useEffect(() => {
+    if (!native || !owned?.running || !owned.tunnelRunning || !owned.publicConnector) {
+      setOwnedPublicHealth(null);
+      return;
+    }
+    void checkOwnedPublicHealth();
+    const onResume = () => { void checkOwnedPublicHealth(); };
+    window.addEventListener("focus", onResume);
+    window.addEventListener("online", onResume);
+    return () => {
+      window.removeEventListener("focus", onResume);
+      window.removeEventListener("online", onResume);
+    };
+  }, [native, owned?.running, owned?.tunnelRunning, owned?.publicConnector, checkOwnedPublicHealth]);
+
+  useEffect(() => {
+    if (!autoRefresh || !native) return;
+    const timer = window.setInterval(() => {
+      void refreshOwnedStatus();
+      if (owned?.running && owned.tunnelRunning && owned.publicConnector) {
+        void checkOwnedPublicHealth();
+      }
+    }, refreshSeconds * 1000);
+    return () => window.clearInterval(timer);
+  }, [autoRefresh, native, refreshSeconds, refreshOwnedStatus, checkOwnedPublicHealth,
+    owned?.running, owned?.tunnelRunning, owned?.publicConnector]);
+
+  function changeRefreshSeconds(seconds: number) {
+    setRefreshSeconds(seconds);
+    try { localStorage.setItem("c2c.desktop.refresh-seconds", String(seconds)); } catch { /* session only */ }
+  }
+
+  function togglePublicPreference(enable: boolean) {
+    if (owned?.running) {
+      if (!ownedBusy) void runOwnedAction(enable ? "public-on" : "public-off");
+      return;
+    }
+    if (!native || !owned?.available || !owned.tunnelCapable || ownedBusy) return;
     try {
-      setOwnedPublicHealth(await inspectOwnedPublicTunnelHealth());
-    } catch (error) {
-      setOwnedPublicHealth({ state: "unavailable", endpoint: null,
-        details: nativeFailureMessage(error, "Tauri 전용 외부 연결 확인에 실패했습니다.") });
-    } finally {
-      setOwnedPublicChecking(false);
+      localStorage.setItem("c2c.desktop.public-preferred", String(enable));
+      setPublicPreferred(enable);
+      notify(enable ? "외부 공개를 다음 MCP 시작에 적용하도록 저장했습니다." : "다음 MCP 시작은 로컬 전용으로 설정했습니다.");
+    } catch {
+      notify("외부 공개 설정을 저장하지 못했습니다. 변경사항은 적용되지 않았습니다.", "error");
     }
   }
 
@@ -328,9 +592,9 @@ function App() {
     if (!owned?.tunnelRunning || !owned.publicConnector) return;
     try {
       await navigator.clipboard.writeText(owned.publicConnector);
-      setOwnedUrlNotice("전용 Quick Tunnel 주소를 복사했습니다. 접속 및 OAuth 인증은 별도로 확인하세요.");
+        notify("공개 MCP 주소를 복사했습니다. 연결은 OAuth 인증 후 확인하세요.");
     } catch {
-      setOwnedUrlNotice("공개 주소를 복사하지 못했습니다. 텍스트 상자에서 직접 복사할 수 있습니다.");
+      notify("공개 주소를 복사하지 못했습니다. 직접 선택해 복사하세요.", "error");
     }
   }
 
@@ -339,181 +603,25 @@ function App() {
     try {
       await navigator.clipboard.writeText(ownedToken);
       setOwnedToken(null);
+      notify("새 Owner Token을 복사하고 앱의 일회성 값을 지웠습니다.");
     } catch {
-      setOwnedError("클립보드 복사에 실패했습니다. 토큰을 표시하지 않았으므로 별도 초기화 절차가 필요합니다.");
+      const message = "클립보드 복사에 실패했습니다. 일회성 토큰은 지워지지 않았습니다.";
+      setOwnedError(message);
+      notify(message, "error");
     }
   }
 
-  const runMigrationCheck = useCallback(async (snapshot = false) => {
-    if (!native) return;
-    setMigrationBusy(true);
-    setMigrationError("");
-    try {
-      const report = snapshot ? await saveLegacySettingsSnapshot() : await inspectLegacyMigration();
-      setMigrationReport(report);
-    } catch (error) {
-      setMigrationError(error instanceof Error ? error.message : "이전 환경 점검에 실패했습니다.");
-    } finally {
-      setMigrationBusy(false);
-    }
-  }, [native]);
-
-  const runBackupCheck = useCallback(async (create = false) => {
-    if (!native) return;
-    if (create && !window.confirm("기존 OAuth 및 Owner Token 해시를 현재 Windows 사용자 계정 전용 DPAPI 백업에 암호화해 저장할까요? 원본은 수정하지 않으며 복구는 아직 지원하지 않습니다.")) return;
-    setBackupBusy(true);
-    setBackupError("");
-    try {
-      setCredentialBackup(create ? await createCredentialBackup() : await inspectCredentialBackup());
-    } catch (error) {
-      setBackupError(error instanceof Error ? error.message : "암호화 백업 확인에 실패했습니다.");
-    } finally {
-      setBackupBusy(false);
-    }
-  }, [native]);
-
-  const runRestoreRehearsal = useCallback(async () => {
-    if (!native) return;
-    if (!window.confirm("암호화 백업을 별도 임시 폴더에서 복원·검증할까요? 평문 인증 파일은 저장하지 않으며 WinForms와 현재 MCP 서버는 그대로 둡니다.")) return;
-    setRehearsalBusy(true);
-    setRehearsalError("");
-    setRehearsal(null);
-    try {
-      setRehearsal(await rehearseCredentialRestore());
-    } catch (error) {
-      setRehearsalError(error instanceof Error ? error.message : "격리 복원 리허설에 실패했습니다.");
-    } finally {
-      setRehearsalBusy(false);
-    }
-  }, [native]);
-
-  useEffect(() => {
-    if (screen === "settings" && native) {
-      void runMigrationCheck();
-      void runBackupCheck();
-    }
-  }, [screen, native, runMigrationCheck, runBackupCheck]);
-
-  const runCliInspection = useCallback(async () => {
-    setCliChecking(true);
-    try {
-      setCliInspection(await inspectInstalledCli("default"));
-    } catch {
-      setCliInspection({
-        available: false, instance: "default", alive: false, healthy: false,
-        tunnelAlive: null, publicHealthy: null, endpoint: null, publicConnector: null,
-        details: "설치된 CLI 상태 조회가 실패했습니다."
-      });
-    } finally {
-      setCliChecking(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (screen === "connections") void runCliInspection();
-  }, [screen, runCliInspection]);
-
-  const runTunnelCheck = useCallback(async () => {
-    // A foreground/resume event can coincide with the one-minute poll.
-    if (tunnelBusy.current) return;
-    tunnelBusy.current = true;
-    setTunnelChecking(true);
-    try {
-      const next = await inspectPublicTunnel("default");
-      const previous = lastTunnel.current;
-      if (previous?.endpoint && next.endpoint && previous.endpoint !== next.endpoint) {
-        setTunnelNotice("Quick Tunnel 주소가 변경됐습니다. ChatGPT에 등록된 커넥터 주소도 확인하세요.");
-      } else if (previous?.state === "online" && next.state === "offline") {
-        setTunnelNotice("로컬 MCP와 별개로 공개 터널 연결이 끊겼습니다. WinForms에서 터널 상태를 확인해 주세요.");
-      } else if (next.state === "online") {
-        setTunnelNotice("");
-      }
-      setTunnelHealth(next);
-      lastTunnel.current = next;
-    } catch {
-      const failed: PublicTunnelHealth = {
-        state: "unavailable", endpoint: null,
-        details: "공개 상태를 검사하지 못했습니다."
-      };
-      setTunnelHealth(failed);
-      lastTunnel.current = failed;
-    } finally {
-      tunnelBusy.current = false;
-      setTunnelChecking(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!native) return;
-    void runTunnelCheck();
-    // Public URLs are less stable than localhost. Check independently, at
-    // most once a minute and whenever the WebView resumes / comes to front.
-    const interval = window.setInterval(() => { void runTunnelCheck(); }, 60_000);
-    const onResume = () => { void runCheck(); void runTunnelCheck(); };
-    const onVisible = () => { if (document.visibilityState === "visible") onResume(); };
-    window.addEventListener("focus", onResume);
-    window.addEventListener("online", onResume);
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      window.clearInterval(interval);
-      window.removeEventListener("focus", onResume);
-      window.removeEventListener("online", onResume);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [native, runTunnelCheck, runCheck]);
-
-  const tunnelOnline = tunnelHealth?.state === "online";
-  const tunnelOffline = tunnelHealth?.state === "offline";
-  const tunnelLabel = tunnelOnline ? "Online" : tunnelOffline ? "Offline" : "미확인";
-
-  const publicConnector = cliInspection?.available ? cliInspection.publicConnector : null;
-  const publicState = tunnelHealth?.details ??
-    (!cliInspection ? "설치된 CLI에서 공개 연결 정보를 확인합니다." : cliInspection.details);
-
-  function refreshPublicState() {
-    void runCliInspection();
-    void runTunnelCheck();
-  }
-
-  async function copyPublicConnector() {
-    if (!publicConnector || tunnelOffline) return;
-    try {
-      await navigator.clipboard.writeText(publicConnector);
-      setPublicCopied(true);
-      window.setTimeout(() => setPublicCopied(false), 1500);
-    } catch { setPublicCopied(false); }
-  }
-
-  async function loadCliLogs(component: CliLogComponent) {
-    setLogsChecking(true);
-    setLogResult(null);
-    try {
-      setLogResult(await inspectInstalledCliLogs(component));
-    } catch {
-      setLogResult({
-        available: false, instance: "default", component, truncated: false, content: "",
-        details: "CLI 로그 조회 중 오류가 발생했습니다."
-      });
-    } finally {
-      setLogsChecking(false);
-    }
-  }
-
-  async function exitPreview(includeOwnedMcp = false) {
+  async function exitPreview() {
     if (exitBusy || ownedBusy) return;
-    if (includeOwnedMcp && !window.confirm(
-      "Tauri 전용 MCP 서버와 Quick Tunnel을 안전하게 중지하고 앱을 종료할까요?\\n\\n현재 ChatGPT의 작업 연결은 끊어집니다. 기존 WinForms/7979 서버는 유지됩니다. 서버 중지에 실패하면 앱을 종료하지 않습니다."
+    if (!window.confirm(
+      "MCP 서버와 Quick Tunnel을 중지하고 앱을 완전히 종료할까요?\n\n현재 ChatGPT 연결이 끊어집니다. 서버 중지에 실패하면 앱은 종료되지 않습니다."
     )) return;
     setExitBusy(true);
     setExitError("");
     try {
-      if (includeOwnedMcp) await closePreviewWithOwnedMcp();
-      else await closePreviewWindow();
+      await closePreviewWithOwnedMcp();
     } catch (error) {
-      setExitError(nativeFailureMessage(error,
-        includeOwnedMcp
-          ? "전용 MCP 종료에 실패했습니다. 앱을 유지하고 상태를 확인하세요."
-          : "Tauri 앱 종료에 실패했습니다."));
+      setExitError(nativeFailureMessage(error, "MCP 종료에 실패했습니다. 앱을 유지하고 상태를 확인하세요."));
     } finally {
       setExitBusy(false);
     }
@@ -528,222 +636,252 @@ function App() {
     }
   }
 
-  async function openLink(kind: TrustedLink) {
-    setLinkError("");
+  /** Shared manual refresh coordinator: exactly the current screen's scope.
+   * It does not execute mutating CLI commands or reinterpret CLI status. */
+  async function refreshVisibleScreen() {
+    if (refreshing.current || ownedBusy || catalogBusy || exitBusy || portBusy ||
+        folderBusy || unregisterBusy) return;
+    refreshing.current = true;
+    setRefreshBusy(true);
     try {
-      await openTrustedLink(kind, kind === "local_health" ? port : undefined);
+      switch (screen) {
+        case "overview":
+          await Promise.all([
+            refreshOwnedStatus(), refreshCatalog(), dashboardRef.current?.refresh(),
+            owned?.tunnelRunning ? checkOwnedPublicHealth() : Promise.resolve()
+          ]);
+          break;
+        case "projects":
+        case "profiles":
+          await refreshCatalog();
+          break;
+        case "connections":
+          await refreshOwnedStatus();
+          if (owned?.tunnelRunning) await checkOwnedPublicHealth();
+          break;
+        case "diagnostics":
+          await Promise.all([
+            diagnosticsScreenRef.current?.refresh(),
+            owned?.tunnelRunning ? checkOwnedPublicHealth() : Promise.resolve()
+          ]);
+          break;
+        case "jobs":
+          await jobsScreenRef.current?.refresh();
+          break;
+        case "cli":
+          await cliScreenRef.current?.refresh();
+          break;
+        case "settings":
+          await Promise.all([refreshOwnedStatus(), refreshPreviewStartup()]);
+          break;
+      }
+    } finally {
+      refreshing.current = false;
+      setRefreshBusy(false);
+    }
+  }
+
+  async function savePort(value: string) {
+    if (!native || portBusy || ownedBusy) throw new Error("지금은 포트를 변경할 수 없습니다.");
+    const next = parseUiPort(value);
+    if (next === null) throw new Error("포트는 1부터 65535까지의 정수여야 합니다.");
+    if (next === (owned?.configuredPort ?? port)) return;
+    ++statusGeneration.current;
+    setPortBusy(true);
+    setOwnedBusy(true);
+    try {
+      const result = await setOwnedPort(next);
+      setOwned(result);
+      setPort(result.port);
+      notify(`포트 저장 완료 · ${result.configuredPort ?? next} · 다음 시작부터 적용`);
     } catch (error) {
-      setLinkError(error instanceof Error ? error.message : String(error));
+      try {
+        const current = await manageOwnedCli("status");
+        setOwned(current);
+        setPort(current.port);
+      } catch { /* Preserve the native error. */ }
+      throw new Error(nativeFailureMessage(error, "MCP 서버 포트 변경에 실패했습니다."));
+    } finally {
+      setPortBusy(false);
+      setOwnedBusy(false);
     }
-  }
-
-  const endpoint = useMemo(() => "http://127.0.0.1:" + port + "/mcp", [port]);
-  const serverOnline = native && !!status?.online;
-  const stateLabel = !native ? "브라우저 미리보기" : checking && !status ? "확인 중" : serverOnline ? "정상 실행 중" : "연결되지 않음";
-
-  async function copyLocalEndpoint() {
-    try {
-      await navigator.clipboard.writeText(endpoint);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      setCopied(false);
-    }
-  }
-
-  function saveSettings(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const next = Number(draftPort);
-    if (!Number.isInteger(next) || next < 1 || next > 65535) {
-      setSettingError("포트는 1부터 65535까지의 정수여야 합니다.");
-      setSettingsNotice("");
-      return;
-    }
-    setSettingError("");
-    setSettingsNotice("로컬 상태 검사 대상 포트만 변경했어. 실제 C2C 서버 설정은 그대로야.");
-    localStorage.setItem("c2c.desktop.health-port", String(next));
-    setPort(next);
   }
 
   function toggleAutoRefresh(next: boolean) {
+    try {
+      localStorage.setItem("c2c.desktop.autorefresh", String(next));
+    } catch {
+      notify("자동 확인 설정을 저장하지 못했습니다.", "error");
+      return;
+    }
     setAutoRefresh(next);
-    localStorage.setItem("c2c.desktop.autorefresh", String(next));
   }
-
-  function statusTag() {
-    return <span className={"status-tag " + (serverOnline ? "online" : "offline")}>
-      <span className="status-dot" />{stateLabel}
-    </span>;
-  }
-
-  const statusLine = status?.details || "로컬 C2C 서비스의 상태를 확인하고 있어요.";
 
   return (
     <div className="shell">
       <aside className="sidebar">
-        <div className="brand"><div className="brand-mark"><Code2 size={19} strokeWidth={2.2} /></div><div><strong>Codex</strong><span>to ChatGPT · Desktop</span></div></div>
-        <div className="nav-section-title">WORKSPACE</div>
+        <button type="button" className="brand" onClick={() => setScreen("overview")}
+          aria-label="ChatGPT To Codex 대시보드로 이동">
+          <img className="brand-mark" src={appLogo} alt=""/><strong>ChatGPT To Codex</strong>
+        </button>
         <nav aria-label="메뉴">
           {NAV.map(item => {
             const Icon = item.icon;
             return <button key={item.name} type="button" className={"nav-item " + (screen === item.name ? "active" : "")} aria-current={screen === item.name ? "page" : undefined} onClick={() => setScreen(item.name)}><Icon size={18} strokeWidth={1.8} /><span>{item.label}</span>{screen === item.name && <ChevronRight size={14} className="nav-tail" />}</button>;
           })}
         </nav>
-        <div className="sidebar-divider" />
-        <div className="nav-section-title">RUNTIME</div>
-        <button type="button" className="mini-runtime" onClick={() => setScreen("connections")}>
-          <HardDrive size={17} />
-          <span><strong>로컬 MCP</strong><small>127.0.0.1:{port}</small></span>
-          <span className={"tiny-led " + (serverOnline ? "glow" : "")} />
-        </button>
-        <div className="sidebar-bottom">
-          <div className="mini-security"><ShieldCheck size={16} /><span>읽기 전용 모니터링</span></div>
-          <div className="sidebar-version">Preview 0.1 · Tauri 2</div>
-        </div>
       </aside>
 
       <main className="workspace">
         <header className="topbar">
-          <div className="breadcrumb"><span>ChatGPT To Codex</span><ChevronRight size={15}/><strong>{NAV.find(n => n.name === screen)?.label}</strong></div>
+          <div className="topbar-quick-actions" role="group" aria-label="MCP 빠른 실행">
+            <button type="button" className="secondary-btn primary"
+              disabled={!native || uiWaiting || (!owned?.running && (!owned?.ready || (publicPreferred && !owned.tunnelCapable)))}
+              onClick={() => { void runOwnedAction(owned?.running ? "stop" : startAction(publicPreferred)); }}>
+              {owned?.running ? <Square size={15}/> : <Play size={15}/>}
+              {owned?.running ? "MCP 중지" : "MCP 시작"}
+            </button>
+            <button type="button" className="secondary-btn"
+              disabled={!native || uiWaiting || !owned?.running}
+              onClick={() => { void runOwnedAction("restart"); }}>
+              <RotateCw size={15}/> 재시작
+            </button>
+          </div>
           <div className="header-actions">
-            <span className="host-indicator"><span className={"host-dot " + (native ? "connected" : "")} />{native ? "이 컴퓨터" : "웹 미리보기"}</span>
-            <button className={"icon-btn " + (checking ? "spin-icon" : "")} type="button" onClick={() => { void runCheck(); }} aria-label="상태 새로고침" title="상태 새로고침" disabled={checking}><RefreshCcw size={17}/></button>
+            <span className="host-indicator" role="status" aria-live="polite"><span className={"host-dot " + (owned?.running && !ownedBusy && native ? "connected" : "")} />{serverStatus}</span>
+            <button className={"icon-btn " + (uiWaiting ? "spin-icon" : "")} type="button"
+              onClick={() => { void refreshVisibleScreen(); }} aria-label="현재 화면 새로고침"
+              title={uiWaiting ? "작업 처리 중" : "현재 화면 새로고침"} aria-busy={uiWaiting} disabled={uiWaiting}><RefreshCcw size={17}/></button>
           </div>
         </header>
 
-        <div className="page-scroll">
+        <div className={screen === "cli" ? "page-scroll page-scroll-cli" : "page-scroll"} ref={pageScrollRef}>
         <div className="page-content">
-        {screen === "overview" && <>
-          <div className="page-heading"><div><div className="eyebrow">LOCAL DEVELOPMENT</div><h1>개발 환경, 한눈에.</h1><p>로컬 MCP 서버의 연결 상태와 프로젝트 실행 환경을 확인하세요.</p></div><button className="secondary-btn" type="button" onClick={() => setScreen("diagnostics")}><Activity size={16}/> 진단 보기 <ArrowUpRight size={14}/></button></div>
-          <div className="metrics">
-            <div className="metric"><div className="metric-label"><Gauge size={17}/>런타임 상태</div><strong>{serverOnline ? "Online" : "Offline"}</strong><span>{stateLabel}</span></div>
-            <div className="metric"><div className="metric-label"><TerminalSquare size={17}/>로컬 포트</div><strong>{port}</strong><span>127.0.0.1</span></div>
-            <div className="metric"><div className="metric-label"><ShieldCheck size={17}/>공개 터널</div><strong>{tunnelLabel}</strong><span>{tunnelOnline ? "HTTPS Health 확인" : tunnelOffline ? "외부 연결 실패 · 로컬은 별도" : "상태 확인 필요"}</span></div>
-          </div>
+        {screen === "overview" && <Dashboard ref={dashboardRef}
+          native={native}
+          owned={owned} ownedBusy={ownedBusy} ownedError={ownedError}
+          ownedPublicHealth={ownedPublicHealth} ownedPublicChecking={ownedPublicChecking}
+          publicPreferred={publicPreferred}
+          catalog={catalog} catalogBusy={catalogBusy} catalogError={catalogError}
+          onOwnedAction={action => { void runOwnedAction(action); }}
+          onNavigate={setScreen}
+        />}
 
-          <div className="content-grid">
-            <section className="panel runtime-panel">
-              <div className="panel-heading"><div className="panel-title"><span className="icon-tile"><TerminalSquare size={18}/></span><div><h2>C2C Runtime</h2><p>이 컴퓨터에서 실행 중인 서비스</p></div></div>{statusTag()}</div>
-              <div className="runtime-hero">
-                <div className={"orbit " + (serverOnline ? "orbit-online" : "")}><div className="orbit-inner">{serverOnline ? <Wifi size={28}/> : <WifiOff size={28}/>}</div></div>
-                <strong>{serverOnline ? "서버가 연결되었어요" : native ? "서버가 대기 중이에요" : "네이티브 앱에서 연결하세요"}</strong>
-                <span>{statusLine}</span>
-              </div>
-              <div className="panel-footer"><div className="muted-row"><Clock3 size={15}/> {autoRefresh && native ? "10초 간격 자동 확인" : "수동 확인"}</div><button type="button" className="secondary-btn" onClick={() => { void runCheck(); }} disabled={checking}><RefreshCcw size={15}/> {checking ? "확인 중..." : "다시 확인"}</button></div>
-            </section>
+        {screen === "projects" && <ProjectsScreen onBusyChange={screenWaitingHandlers.projects}
+          catalog={catalog} catalogBusy={catalogBusy} catalogError={catalogError}
+          ownedRunning={owned?.running === true} ownedBusy={ownedBusy}
+          pickedFolder={pickedFolder} folderBusy={folderBusy}
+          folderName={folderName} folderId={folderId} folderError={folderError}
+          unregisterTarget={unregisterTarget} unregisterTyped={unregisterTyped}
+          unregisterBusy={unregisterBusy} unregisterError={unregisterError}
+          onBrowse={() => { void browseOwnedFolder(); }}
+          onCancelBrowse={() => { void discardOwnedFolder(); }}
+          onFolderName={setFolderName} onFolderId={setFolderId}
+          onRegister={() => { void registerOwnedFolder(); }}
+          onRequestUnregister={requestUnregister} onCancelUnregister={cancelUnregister}
+          onUnregisterTyped={setUnregisterTyped}
+          onConfirmUnregister={() => { void confirmUnregister(); }}
+          onNotify={notify}
+          onManageRuntime={() => setScreen("connections")}
+          onRefreshCatalog={refreshCatalog}
+        />}
 
-            <div className="right-column">
-              <section className="panel connection-preview">
-                <div className="panel-heading"><div className="panel-title"><span className="icon-tile"><PlugZap size={18}/></span><div><h2>MCP 연결</h2><p>로컬 커넥터 주소</p></div></div></div>
-                <label className="field-label" htmlFor="overview-endpoint">Local endpoint</label>
-                <div className="endpoint"><input id="overview-endpoint" readOnly value={endpoint} aria-label="로컬 MCP URL"/><button type="button" aria-label="로컬 URL 복사" onClick={() => { void copyLocalEndpoint(); }}>{copied ? <Check size={16}/> : <Copy size={16}/>}</button></div>
-                <div className="informative-note"><CircleAlert size={16}/><span>{tunnelOffline ? "로컬 MCP는 정상이어도 공개 Quick Tunnel은 현재 연결되지 않습니다." : "로컬 주소는 ChatGPT 웹에서 직접 접근할 수 없어요. 공개 터널은 별도로 검사합니다."}</span></div>
-                <button type="button" className="text-action" onClick={() => setScreen("connections")}>연결 자세히 보기 <ChevronRight size={16}/></button>
-              </section>
-              <section className="panel project-panel">
-                <div className="panel-heading"><div className="panel-title"><span className="icon-tile"><FolderCode size={18}/></span><div><h2>프로젝트 관리</h2><p>CLI 공통 인스턴스 연동 준비 중</p></div></div></div>
-                <p className="description">기존 WinForms의 프로젝트 선택과 독립 Tauri CLI의 프로젝트·프로필 목록을 조회할 수 있습니다.</p>
-                <span className="coming-soon">목록 조회 지원 · 선택은 추후 연결</span>
-                <button type="button" className="text-action legacy-link" onClick={() => setScreen("manage")}>관리 화면 보기 <ChevronRight size={16}/></button>
-              </section>
-            </div>
-          </div>
-        </>}
+        {screen === "profiles" && <ProfilesScreen onBusyChange={screenWaitingHandlers.profiles}
+          catalog={catalog} catalogBusy={catalogBusy} catalogError={catalogError}
+          onRefresh={refreshCatalog} onNotify={notify}
+        />}
 
-        {screen === "manage" && <>
-          <div className="page-heading"><div><div className="eyebrow">MANAGEMENT</div><h1>런타임 관리</h1>
-            <p>기존 Windows 런처의 관리 항목을 먼저 배치했어. 실제 서버 제어는 안전성 검증 후 연결해.</p></div></div>
-          <ManagementControls onConnections={() => setScreen("connections")} onSettings={() => setScreen("settings")} onExit={() => { void exitPreview(); }} onCompleteExit={() => { void exitPreview(true); }} exitBusy={exitBusy} exitError={exitError}
-            onHide={() => { void hideToTray(); }} trayError={trayError}
-            owned={owned} ownedBusy={ownedBusy} ownedError={ownedError} ownedToken={ownedToken}
-            ownedUrlNotice={ownedUrlNotice} onCopyOwnedConnector={() => { void copyOwnedConnector(); }}
-            ownedPublicHealth={ownedPublicHealth} ownedPublicChecking={ownedPublicChecking}
-            onCheckOwnedPublicHealth={() => { void checkOwnedPublicHealth(); }}
-            catalog={catalog} catalogBusy={catalogBusy} catalogError={catalogError} onRefreshCatalog={() => { void refreshCatalog(); }}
-            pickedFolder={pickedFolder} folderBusy={folderBusy} folderName={folderName} onFolderName={setFolderName}
-            folderId={folderId} onFolderId={setFolderId} folderError={folderError} folderNotice={folderNotice}
-            onBrowseFolder={() => { void browseOwnedFolder(); }} onCancelFolder={() => { void discardOwnedFolder(); }}
-            onRegisterFolder={() => { void registerOwnedFolder(); }}
-            unregisterTarget={unregisterTarget} unregisterTyped={unregisterTyped}
-            onUnregisterTyped={setUnregisterTyped} unregisterBusy={unregisterBusy}
-            unregisterError={unregisterError} unregisterNotice={unregisterNotice}
-            onRequestUnregister={requestUnregister} onCancelUnregister={cancelUnregister}
-            onConfirmUnregister={() => { void confirmUnregister(); }}
-            onOwnedAction={(action) => { void runOwnedAction(action); }} onCopyToken={() => { void copyOwnedToken(); }}/>
-        </>}
+        {screen === "jobs" && <JobsScreen ref={jobsScreenRef} onNotify={notify} onBusyChange={screenWaitingHandlers.jobs}
+        />}
 
         {screen === "cli" && <>
-          <div className="page-heading"><div><div className="eyebrow">CLI PARITY</div><h1>CLI 기능</h1><p>독립 Tauri 인스턴스의 프로필·설정·진단을 공식 CLI 명령과 대응시켜 관리합니다.</p></div></div>
-          <CliParityPanel />
+          <header className="screen-heading"><div><h1>CLI</h1></div></header>
+          <CliConsole ref={cliScreenRef} onNotify={notify} onBusyChange={screenWaitingHandlers.cli} onPickRepository={async () => {
+            if (owned?.running || ownedBusy || folderBusy || unregisterBusy || unregisterTarget !== null || pickedFolder) {
+              notify("프로젝트 화면에서 진행 중인 작업을 마치고 MCP를 중지한 뒤 등록하세요.", "error");
+              return;
+            }
+            setScreen("projects");
+            await browseOwnedFolder();
+          }} onPickConfigImport={async () => {
+            if (owned?.running || ownedBusy) {
+              notify("MCP를 중지한 뒤 구성을 가져오세요.", "error");
+              return;
+            }
+            try {
+              const preview = await previewOwnedConfigImport();
+              if (preview) {
+                setConsoleBackupPreview(preview);
+                setScreen("settings");
+              }
+            } catch (error) {
+              notify(nativeFailureMessage(error, "구성 미리보기를 열지 못했습니다."), "error");
+            }
+          }} onRuntimeChanged={() => {
+            void refreshOwnedStatus();
+            void refreshCatalog();
+          }}/>
         </>}
 
-        {screen === "connections" && <>
-          <div className="page-heading"><div><div className="eyebrow">CONNECTIVITY</div><h1>연결</h1><p>C2C 서버의 로컬 주소와 연결 가능 상태를 확인합니다.</p></div></div>
-          <section className="panel page-panel"><div className="panel-heading"><div className="panel-title"><span className="icon-tile"><PlugZap size={18}/></span><div><h2>로컬 MCP 엔드포인트</h2><p>로컬 상태 검사와 동일한 포트를 사용합니다.</p></div></div>{statusTag()}</div><label className="field-label" htmlFor="connections-endpoint">LOCAL ADDRESS</label><div className="endpoint roomy"><input id="connections-endpoint" readOnly value={endpoint}/><button type="button" onClick={() => { void copyLocalEndpoint(); }}>{copied ? <Check size={16}/> : <Clipboard size={16}/>} {copied ? "복사 완료" : "복사"}</button></div><div className="info-row"><ShieldCheck size={18}/><div><strong>로컬 주소만 표시</strong><p>Owner Token을 읽거나 표시하지 않으며 외부 터널을 생성하지 않습니다.</p></div></div><div className="info-row"><CircleHelp size={18}/><div><strong>ChatGPT 웹 연결은 별도 설정</strong><p>기존 Windows 앱의 터널은 별도로 관리됩니다. 새 Tauri 전용 Quick Tunnel의 시작·외부 Health 검사는 관리 화면에서 수행하며 18797 인스턴스만 사용합니다.</p></div></div></section>
-          <section className="panel page-panel" style={{ marginTop: 20 }}>
-            <div className="panel-heading">
-              <div className="panel-title"><span className="icon-tile"><TerminalSquare size={18}/></span>
-                <div><h2>CLI 관리 인스턴스</h2><p>기존 Windows 설치본 · default 인스턴스</p></div>
-              </div>
-              <button className="secondary-btn" type="button" disabled={cliChecking} onClick={() => { void runCliInspection(); }}>
-                <RefreshCcw size={15}/>{cliChecking ? "조회 중..." : "CLI 조회"}
-              </button>
-            </div>
-            <div className="info-row">
-              <ShieldCheck size={18}/>
-              <div>
-                <strong>{cliInspection?.available ? (cliInspection.healthy ? "CLI 인스턴스 정상" : "CLI 인스턴스 미응답") : "CLI 확인 필요"}</strong>
-                <p>{cliInspection?.details ?? "CLI 상태 정보를 조회하는 중입니다."}</p>
-                {cliInspection?.available && <p>인스턴스: {cliInspection.instance} · 서버: {cliInspection.alive ? "실행 중" : "꺼짐"} · 터널: {cliInspection.tunnelAlive === null ? "정보 없음" : cliInspection.tunnelAlive ? "실행 중" : "꺼짐"}</p>}
-                {cliInspection?.available && cliInspection.endpoint && <p>CLI Health: {cliInspection.endpoint}</p>}
-              </div>
-            </div>
-            <div className="info-row">
-              <LockKeyhole size={18}/>
-              <div><strong>안전한 읽기 전용 연결</strong>
-                <p>설치된 CLI의 health 명령만 사용합니다. MCP 서버를 시작·종료하지 않고 Owner Token도 읽지 않습니다.</p>
-              </div>
-            </div>
-          </section>
-          <LegacyConnectionControls publicConnector={publicConnector ?? null} publicState={publicState} publicVerified={tunnelOnline} publicOffline={tunnelOffline} publicNotice={tunnelNotice} onCopyPublic={() => { void copyPublicConnector(); }} publicCopied={publicCopied} onRefreshPublic={refreshPublicState} checking={cliChecking || tunnelChecking}/>
-        </>}
+        {screen === "connections" && <ConnectionsSecurityScreen onBusyChange={screenWaitingHandlers.connections}
+          native={native} owned={owned} ownedBusy={ownedBusy} ownedError={ownedError}
+          port={port} portBusy={portBusy} onSavePort={savePort}
+          ownerTokenPending={!!ownedToken}
+          tokenCopyAvailable={owned?.tokenCopyAvailable === true} publicPreferred={publicPreferred}
+          autoRefresh={autoRefresh} publicHealth={ownedPublicHealth} publicChecking={ownedPublicChecking}
+          onManagedAction={action => { void runOwnedAction(action); }}
+          onTogglePublic={togglePublicPreference}
+          onCopyPublic={() => { void copyOwnedConnector(); }}
+          onCopyToken={() => { void copyOwnedToken(); }}
+          onCopyStoredToken={async () => { await copyOwnedOwnerToken(); setOwnedToken(null); }}
+          onRegisterToken={async (candidate) => {
+            await registerOwnedOwnerToken(candidate);
+            await runOwnedAction("status");
+          }}
+          onNotify={notify}
+          onDiagnostics={() => setScreen("diagnostics")}
+        />}
 
-        {screen === "diagnostics" && <>
-          <div className="page-heading"><div><div className="eyebrow">DIAGNOSTICS</div><h1>진단</h1><p>로컬 Health 검사 기록과 설치된 CLI의 서버·터널 로그를 확인합니다.</p></div><button className="secondary-btn" onClick={() => { void runCheck(); }} disabled={checking}><RefreshCcw size={16}/> 다시 확인</button></div>
-          <section className="panel page-panel"><div className="panel-heading"><div className="panel-title"><span className="icon-tile"><Activity size={18}/></span><div><h2>상태 확인 기록</h2><p>현재 세션 · 최근 12건</p></div></div>{statusTag()}</div><div className="event-list">{history.length ? history.map((item, i) => <div className="event" key={item.time + i}><span className={"event-dot " + (item.online ? "ok" : "")}/><div><strong>{item.online ? "Health 확인 성공" : "Health 확인"}</strong><p>{item.message}</p></div><time>{item.time}</time></div>) : <p className="description">아직 검사 기록이 없습니다.</p>}</div></section>
-          <LegacyDiagnosticsControls checking={checking} onLocalHealth={() => { void runCheck(); }} onPublicHealth={refreshPublicState} tunnelChecking={tunnelChecking || cliChecking} tunnelStatus={tunnelHealth?.details ?? "아직 검사하지 않았습니다."} onViewLogs={(component) => { void loadCliLogs(component); }} logsChecking={logsChecking} logResult={logResult}
-            native={native} localVerified={serverOnline} localChecked={status !== null} localDetails={status?.details ?? "로컬 MCP 서버 상태를 확인하고 있습니다."} localPort={port}
-            publicVerified={tunnelOnline} publicHealthState={tunnelHealth?.state ?? null} openError={linkError}
-            onOpenLocalHealth={() => { void openLink("local_health"); }} onOpenPublicHealth={() => { void openLink("public_health"); }}
-            onOpenGithub={() => { void openLink("github"); }} onOpenDeveloper={() => { void openLink("developer"); }}/>
-        </>}
+        {screen === "diagnostics" && <DiagnosticsScreen ref={diagnosticsScreenRef} onBusyChange={screenWaitingHandlers.diagnostics}
+          native={native} owned={owned} ownedBusy={ownedBusy} ownedError={ownedError}
+        />}
 
-        {screen === "settings" && <>
-          <div className="page-heading"><div><div className="eyebrow">PREFERENCES</div><h1>설정</h1><p>모니터링과 별도 Tauri 자동 시작 상태를 관리합니다. 기존 C2C CLI 설정은 변경하지 않습니다.</p></div></div>
-          <section className="panel page-panel"><div className="panel-heading"><div className="panel-title"><span className="icon-tile"><Settings2 size={18}/></span><div><h2>모니터링</h2><p>조회 대상과 갱신 주기를 관리합니다.</p></div></div></div><form onSubmit={saveSettings} className="settings-form"><label htmlFor="port-setting">로컬 MCP 포트</label><p>상태 확인 요청을 보낼 localhost 포트입니다.</p><div className="setting-control"><input id="port-setting" type="number" min="1" max="65535" value={draftPort} onChange={event => setDraftPort(event.target.value)}/><button type="submit" className="secondary-btn">조회 포트 저장</button></div>{settingError && <p className="form-error" role="alert">{settingError}</p>}{settingsNotice && <p className="form-ok" role="status">{settingsNotice}</p>}</form><div className="settings-row"><div><strong>자동 상태 확인</strong><p>Tauri 앱에서 10초마다 로컬 서버 상태를 조회합니다.</p></div><button type="button" className={"switch " + (autoRefresh ? "enabled" : "")} role="switch" aria-checked={autoRefresh} aria-label="자동 상태 확인" onClick={() => toggleAutoRefresh(!autoRefresh)}><span /></button></div><div className="info-row"><LockKeyhole size={18}/><div><strong>보안</strong><p>서버 시작/중지, 원격 쓰기 권한, Owner Token은 이 설정에서 변경하지 않습니다.</p></div></div></section>
-          <section className="panel page-panel" style={{ marginTop: 20 }}>
-            <div className="panel-heading"><div className="panel-title"><span className="icon-tile"><Settings2 size={18}/></span><div><h2>Windows 로그인 시작</h2><p>기존 WinForms와 별도로 Tauri 앱만 실행</p></div></div></div>
-            <div className="settings-row">
-              <div><strong>Tauri 자동 시작</strong><p>{previewStartup?.details ?? "자동 시작 등록 상태를 조회 중입니다."}</p></div>
-              <button type="button" className={"switch " + (previewStartup?.enabled ? "enabled" : "")} role="switch" aria-label="Tauri 로그인 자동 시작" aria-checked={previewStartup?.enabled ?? false}
-                disabled={!previewStartup?.supported || startupBusy} onClick={() => { void togglePreviewStartup(!previewStartup?.enabled); }}><span /></button>
-            </div>
-            {startupError && <p className="form-error" role="alert">{startupError}</p>}
-            <div className="info-row"><LockKeyhole size={18}/><div><strong>안전 제한</strong><p>휴대용 ZIP 프리뷰에서는 변경할 수 없습니다. Tauri 전용 설치 경로를 검증한 경우에만 사용자 계정의 별도 등록 항목을 변경하며, 기존 WinForms와 CLI 서버는 변경하지 않습니다.</p></div></div>
-          </section>
-          <LegacySettingsControls />
-          <MigrationPreflight report={migrationReport} busy={migrationBusy} error={migrationError}
-            onInspect={() => { void runMigrationCheck(); }} onSnapshot={() => { void runMigrationCheck(true); }}
-            backup={credentialBackup} backupBusy={backupBusy} backupError={backupError}
-            onBackup={() => { void runBackupCheck(true); }} onVerifyBackup={() => { void runBackupCheck(false); }}
-            rehearsal={rehearsal} rehearsalBusy={rehearsalBusy} rehearsalError={rehearsalError}
-            onRehearse={() => { void runRestoreRehearsal(); }}/>
-        </>}
+        {screen === "settings" && <SettingsScreen
+          consoleBackupPreview={consoleBackupPreview}
+          onConsoleBackupPreviewOpened={() => setConsoleBackupPreview(null)}
+          running={owned?.running === true}
+          onConfigImported={async () => { await Promise.all([refreshCatalog(), refreshOwnedStatus()]); }}
+          onNotify={notify}
+          theme={theme}
+          onThemeChange={setTheme}
+          native={native}
+          autoRefresh={autoRefresh} onAutoRefresh={toggleAutoRefresh}
+          refreshSeconds={refreshSeconds} onRefreshSeconds={changeRefreshSeconds}
+          previewStartup={previewStartup} startupBusy={startupBusy} startupError={startupError}
+          onToggleStartup={enable => { void togglePreviewStartup(enable); }}
+          exitBusy={exitBusy} ownedBusy={ownedBusy} exitError={exitError} trayError={trayError}
+          onHide={() => { void hideToTray(); }}
+          onExitAll={() => { void exitPreview(); }}
+        />}
 
-        <footer><span>ChatGPT To Codex · desktop preview</span><span><ExternalLink size={13}/> Local-first • Tauri + React</span></footer>
         </div>
         </div>
       </main>
+      {rotationDialogOpen && <OwnerTokenRotationDialog
+        busy={ownedBusy} ready={owned?.ready === true} running={owned?.running === true}
+        error={ownedError}
+        onCancel={() => { if (!ownedBusy) setRotationDialogOpen(false); }}
+        onConfirm={() => { void runOwnedAction("rotate-token", true); }}
+      />}
+      {exitBusy && <div className="exit-progress-backdrop" role="status" aria-live="polite"
+        aria-label="C2C 종료 진행 중">
+        <div className="exit-progress-dialog">
+          <span className="exit-progress-spinner" aria-hidden="true"/>
+          <strong>MCP 서버와 터널을 종료하는 중...</strong>
+          <p>안전하게 종료하고 있어요. 완료되면 앱이 닫힙니다.</p>
+        </div>
+      </div>}
+      <Toast toast={toast}/>
     </div>
   );
 }

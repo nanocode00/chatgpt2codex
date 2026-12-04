@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { storeOwnerToken } from "../auth/owner-token.js";
+import { writeManagedRepositories } from "../runtime/catalog.js";
 import { SafeAdapterOperationRegistry } from "../adapters/operation-registry.js";
 import type { SafeAdapterOperationDefinition } from "../adapters/operation-types.js";
 import type { Lease, ToolContext } from "../types.js";
@@ -200,6 +201,33 @@ describe("Custom GPT action bridge", () => {
     await fs.rm(projectRoot, { recursive: true, force: true });
   });
 
+  it("lists the shared registered catalog and keeps discovered projects separately selectable", async () => {
+    const ctx = makeCtx(stateDir, projectRoot);
+    ctx.config.runtimeConfigDir = path.join(stateDir, "config");
+    await writeManagedRepositories(ctx.config.runtimeConfigDir, {
+      version: 1,
+      repositories: [{ id: "registered", name: "Registered", root: path.join(stateDir, "unavailable") }],
+    });
+    const server = await startApp(ctx);
+    stop = server.stop;
+    const list = async (body: object) => {
+      const response = await postAction(server.baseUrl, "/actions/workspace-list-projects", body);
+      expect(response.ok).toBe(true);
+      return (await response.json()).structuredContent.projects;
+    };
+    expect(await list({})).toEqual([expect.objectContaining({
+      id: "registered", projectId: "registered", available: false, source: "registered",
+    })]);
+    expect(await list({ view: "discovered" })).toEqual([expect.objectContaining({
+      projectId: ctx.registry[0]!.projectId, source: "discovered",
+    })]);
+    expect(await list({ view: "all" })).toHaveLength(2);
+    const selection = await postAction(server.baseUrl, "/actions/project-select", {
+      projectId: ctx.registry[0]!.projectId, reason: "Inspect discovered fixture", preset: "read-only",
+    });
+    expect((await selection.json()).ok).toBe(true);
+  });
+
   it("serves an OpenAPI schema for GPT Actions", async () => {
     const server = await startApp(makeCtx(stateDir, projectRoot));
     stop = server.stop;
@@ -334,7 +362,7 @@ describe("Custom GPT action bridge", () => {
     expect(body.components.schemas.GoalWorkflowInput.type).toBe("object");
     expect(body.components.schemas.GoalWorkflowInput.required).toEqual(["mode"]);
     expect(body.components.schemas.GoalWorkflowInput.additionalProperties).toBe(false);
-    expect(body.components.schemas.GoalWorkflowInput.properties?.mode?.enum).toEqual(["intake", "loop", "resume"]);
+    expect(body.components.schemas.GoalWorkflowInput.properties?.mode?.enum).toEqual(["intake", "loop", "resume", "transition", "create", "next", "inspect", "record"]);
     expect(body.components.schemas.GoalWorkflowInput.oneOf).toBeUndefined();
     expect(body.components.schemas.GoalWorkflowInput.anyOf).toBeUndefined();
     expect(body.components.schemas.RepoInspectInput.required).toEqual(["projectId", "view"]);
@@ -745,6 +773,54 @@ describe("Custom GPT action bridge", () => {
     expect(legacyLoop.ok).toBe(true);
     expect(legacyLoop.structuredContent?.turn).toBe(1);
     expect(legacyLoop.structuredContent?.remainingTurns).toBe(2);
+
+    const created = await postAction(server.baseUrl, "/actions/goal-workflow", {
+      mode: "create", goal: "Review the summary", maxTurns: 2,
+    });
+    const createdJob = await created.json();
+    expect(createdJob).toMatchObject({ ok: true, structuredContent: { status: "active", turnCount: 0 } });
+    const createdId = createdJob.structuredContent.loopId;
+    const nextEdit = await postAction(server.baseUrl, "/actions/goal-workflow", {
+      mode: "next", loopId: createdId, steps: ["Review notes"],
+    });
+    expect(await nextEdit.json()).toMatchObject({ ok: true, structuredContent: { manualNextActions: ["Review notes"] } });
+    const nextRead = await postAction(server.baseUrl, "/actions/goal-workflow", { mode: "next", loopId: createdId });
+    expect(await nextRead.json()).toMatchObject({ ok: true, structuredContent: { manualNextActions: ["Review notes"] } });
+    const progressed = await postAction(server.baseUrl, "/actions/goal-workflow", {
+      mode: "loop", loopId: createdId, lastResult: "Reviewed the summary",
+    });
+    expect(await progressed.json()).toMatchObject({ ok: true, structuredContent: { turn: 1, manualNextActions: ["Review notes"] } });
+    for (const [action, status, reason] of [
+      ["block", "blocked", "Missing review input"], ["resume", "active"], ["cancel", "canceled"],
+    ] as const) {
+      const response = await postAction(server.baseUrl, "/actions/goal-workflow", {
+        mode: "transition", loopId: createdId, action, ...(reason ? { reason } : {}),
+      });
+      expect(await response.json()).toMatchObject({ ok: true, structuredContent: { jobStatus: status, turnCount: 1 } });
+    }
+    const listed = await postAction(server.baseUrl, "/actions/goal-workflow", {
+      mode: "inspect", view: "list",
+    });
+    expect(await listed.json()).toMatchObject({ ok: true, structuredContent: {
+      jobs: expect.arrayContaining([expect.objectContaining({ id: createdId, status: "canceled" })]),
+    } });
+    const recordCreated = await postAction(server.baseUrl, "/actions/goal-workflow", {
+      mode: "create", goal: "Record a result", maxTurns: 1,
+    });
+    const recordId = (await recordCreated.json()).structuredContent.loopId;
+    const recorded = await postAction(server.baseUrl, "/actions/goal-workflow", {
+      mode: "record", loopId: recordId, result: "One result",
+    });
+    expect(await recorded.json()).toMatchObject({ ok: true, structuredContent: { status: "paused", turnCount: 1 } });
+    const logs = await postAction(server.baseUrl, "/actions/goal-workflow", {
+      mode: "inspect", view: "logs", loopId: recordId,
+    });
+    expect(await logs.json()).toMatchObject({ ok: true, structuredContent: { lastResult: "One result" } });
+
+    const invalidResume = await postAction(server.baseUrl, "/actions/goal-workflow", {
+      mode: "transition", loopId: createdId, action: "resume",
+    });
+    expect((await invalidResume.json()).ok).toBe(false);
 
     for (const input of [
       { mode: "invalid", goal: "x" },

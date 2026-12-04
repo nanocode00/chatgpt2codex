@@ -1,0 +1,29 @@
+.dashboard-root{display:flex;flex-direction:column;gap:20px;width:100%;min-width:0;color:light-dark(#1c2430, #e8e8e8);container-name:dashboard;container-type:inline-size}
+.dash-runtime,.dash-summary,.dash-panel{min-width:0;border:1px solid light-dark(#d6dce4, #414141);border-radius:14px;background:light-dark(#ffffff, #222);padding:19px}
+.dash-runtime{padding:22px;background:light-dark(#f1f4f7, #282828)}
+.dash-runtime-head{display:flex;align-items:center;gap:13px}
+.dash-runtime-icon{display:grid;place-items:center;flex:none;width:44px;height:44px;border:1px solid light-dark(#a3acb9, #555);border-radius:10px;background:light-dark(#e6ebf1, #363636)}
+.dash-runtime-name{flex:1;min-width:0}
+.dash-runtime-name h2,.dash-jobs-head h2{margin:0;font-size:16px;font-weight:650}
+.dash-state{display:inline-flex;align-items:center;gap:6px;margin-top:5px;color:light-dark(#4f5b6b, #bbb);font-size:12px}
+.dash-led{width:7px;height:7px;border-radius:50%;background:light-dark(#8490a0, #999)}
+.dash-state-online .dash-led{background:light-dark(#3d8c5f, #76c697)}
+.dash-state-unavailable .dash-led{background:light-dark(#fce9e9, #e69e94)}
+.dash-error{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:14px;padding:10px;border:1px solid light-dark(#d49b9c, #875050);border-radius:8px;color:light-dark(#902f32, #f0c7c7);background:light-dark(#fce9e9, #392b2b);font-size:12px;overflow-wrap:anywhere}
+.dash-error>span{flex:1;min-width:120px}
+.dash-status-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.dash-summary{display:flex;flex-direction:column;align-items:flex-start;gap:13px;color:light-dark(#1c2430, #eee);text-align:left;cursor:pointer}
+.dash-summary:hover{background:light-dark(#f1f4f7, #2c2c2c);border-color:light-dark(#a3acb9, #666)}
+.dash-summary-heading{display:flex;align-items:center;gap:8px;width:100%;font-size:12px;color:light-dark(#4f5b6b, #c5c5c5)}
+.dash-summary-heading svg{flex:none}
+.dash-summary-heading svg:last-child{margin-left:auto}
+.dash-summary-value{font-size:20px;font-weight:700;word-break:keep-all}
+.dash-jobs-empty{font-size:12px;color:light-dark(#4f5b6b, #aaa)}
+.dash-jobs-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.dash-jobs-empty{margin:16px 0 0}
+.dash-job-list{display:grid;gap:0;list-style:none;margin:12px 0 0;padding:0}
+.dash-job-list li{display:flex;align-items:center;gap:9px;border-top:1px solid light-dark(#d6dce4, #3c3c3c);padding:11px 0;font-size:12px}
+.dash-job-list li>svg{flex:none;color:light-dark(#4f5b6b, #aaa)}
+.dash-job-list strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dash-job-list li>span{border:1px solid light-dark(#a3acb9, #555);border-radius:20px;padding:4px 8px;white-space:nowrap;color:light-dark(#1c2430, #ddd)}
+.dashboard-root button:focus-visible{outline:2px solid light-dark(#66758a, #aaa);outline-offset:2px}

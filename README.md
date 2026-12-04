@@ -146,6 +146,18 @@ Windows short version:
    web connector if needed, then click **Start MCP**.
 6. Copy the `/mcp` Connector URL and approve it in ChatGPT with the Owner Token.
 
+To install only the Windows CLI from this checkout, install Node.js 22 or
+later, then run this from the repository in PowerShell:
+
+```powershell
+.\scripts\Install-C2CCli.ps1
+```
+
+Open a new terminal after installation to use `c2c`. For an existing install,
+stop any running C2C servers and run `.\scripts\Install-C2CCli.ps1 -Update`.
+The script keeps the previous CLI files in a backup directory and leaves
+your server and project settings in their existing locations.
+
 Keep the Owner Token private. Treat it like a password.
 
 ## CLI Runtime And Configuration

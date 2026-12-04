@@ -10,8 +10,8 @@ use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
 const RUN_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const VALUE_NAME: &str = "ChatGPT To Codex Tauri Preview";
-const PROGRAM_FOLDER: &str = "ChatGPT To Codex Tauri Preview";
+const VALUE_NAME: &str = if cfg!(feature = "shared-cli") { "ChatGPT To Codex Desktop" } else { "ChatGPT To Codex Tauri Preview" };
+const PROGRAM_FOLDER: &str = VALUE_NAME;
 const EXE_NAME: &str = "chatgpt2codex-desktop.exe";
 
 #[derive(Serialize)]

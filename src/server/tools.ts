@@ -1,3 +1,4 @@
+import { jobDirectory, jobNextActions, readManualNextActions, createDurableJob, writeJobTurn, statusAfterJobTurn, recordJobProgress, listDurableJobs, readDurableJob, durableJobLogs, normalizeJobStatus, transitionJobFile, withJobWriteLock } from "../runtime/jobs.js";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -16,7 +17,7 @@ import {
   type ToolResult,
 } from "../types.js";
 import { scanWorkspace, findProject, inspectProjectRoot } from "../workspace/registry.js";
-import { readManagedRepositories } from "../runtime/catalog.js";
+import { listRegisteredRepositories, readManagedRepositories, unregisteredProjects } from "../runtime/catalog.js";
 import { defaultRuntimeConfigDir } from "../runtime/config.js";
 import { makeLease } from "../workspace/project-select.js";
 import { requireProjectLease } from "../workspace/lease-guard.js";
@@ -804,8 +805,7 @@ export async function discoverE2eAutomation(root: string, cwd?: string): Promise
 
 function goalsDirForContext(ctx: ToolContext): string {
   const instanceName = ctx.config.instanceName;
-  if (!instanceName || instanceName === "default") return path.join(ctx.stateDir, "goals");
-  return path.join(ctx.stateDir, "goals", instanceName.replace(/[^A-Za-z0-9_.-]/g, "_"));
+  return jobDirectory(ctx.stateDir, instanceName?.replace(/[^A-Za-z0-9_.-]/g, "_"));
 }
 
 async function writeGoalIntake(ctx: ToolContext, payload: Record<string, unknown>): Promise<string> {
@@ -814,12 +814,6 @@ async function writeGoalIntake(ctx: ToolContext, payload: Record<string, unknown
   await fs.mkdir(goalsDir, { recursive: true });
   await fs.writeFile(path.join(goalsDir, `${goalId}.json`), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
   return goalId;
-}
-
-async function writeGoalLoop(ctx: ToolContext, loopId: string, payload: Record<string, unknown>): Promise<void> {
-  const loopsDir = goalsDirForContext(ctx);
-  await fs.mkdir(loopsDir, { recursive: true });
-  await fs.writeFile(path.join(loopsDir, `${loopId}.loop.json`), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
 }
 
 async function latestGoalLoop(
@@ -1226,6 +1220,118 @@ export function registerTools(server: unknown, ctx: ToolContext): void {
   );
 
   registerTool(
+    "job_inspect",
+    {
+      title: "Inspect saved jobs",
+      description: "List jobs, get one job's status, or read its recent recorded turns.",
+      annotations: READ_ONLY_ANNOTATIONS,
+      inputSchema: {
+        view: z.enum(["list", "status", "logs"]),
+        loopId: z.string().regex(/^loop-[A-Za-z0-9.-]+$/).max(128).optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      },
+    },
+    async (input) => withErrorMapping<Record<string, unknown>>(ctx, "job_inspect", input, async () => {
+      const dir = goalsDirForContext(ctx);
+      if (input.view === "list") {
+        return makeResult({ jobs: await listDurableJobs(ctx.stateDir, dir) }, "Saved jobs");
+      }
+      if (!input.loopId) throw new Error("loopId is required");
+      if (input.view === "logs") {
+        const logs = await durableJobLogs(ctx.stateDir, input.loopId, input.limit, dir);
+        if (!logs) throw new Error("Job not found");
+        return makeResult({ ...logs, turns: logs.turns.map(turn => {
+          if (!turn || typeof turn !== "object") return {};
+          const raw = turn as Record<string, unknown>;
+          return { turn: raw.turn, at: raw.at,
+            lastResult: typeof raw.lastResult === "string" ? redact(raw.lastResult) : undefined,
+            nextActions: Array.isArray(raw.nextActions) ? raw.nextActions.filter(step => typeof step === "string").map(step => redact(step)) : [],
+          };
+        }), lastResult: logs.lastResult ? redact(logs.lastResult) : undefined }, "Job records");
+      }
+      const job = await readDurableJob(ctx.stateDir, input.loopId, dir);
+      if (!job) throw new Error("Job not found");
+      const { filePath: _file, turns: _turns, ...summary } = job;
+      return makeResult(summary, `Job state: ${job.status}`);
+    }),
+  );
+
+  registerTool(
+    "job_record",
+    {
+      title: "Record job progress",
+      description: "Add one result to an active job and apply its turn limit.",
+      annotations: LOCAL_STATE_ANNOTATIONS,
+      inputSchema: {
+        loopId: z.string().regex(/^loop-[A-Za-z0-9.-]+$/).max(128).refine(id => !id.includes("..")),
+        result: z.string().trim().min(1).max(1000),
+      },
+    },
+    async (input) => withErrorMapping(ctx, "job_record", { loopId: input.loopId }, async () => {
+      const file = path.join(goalsDirForContext(ctx), input.loopId + ".loop.json");
+      const { filePath: _file, turns: _turns, ...job } = await recordJobProgress(file, redact(input.result));
+      return makeResult(job, `Recorded turn ${job.turnCount}.`);
+    }),
+  );
+
+  registerTool(
+    "job_create",
+    {
+      title: "Create a saved job",
+      description: "Create an active job with zero recorded turns. Does not execute the job.",
+      annotations: LOCAL_STATE_ANNOTATIONS,
+      inputSchema: {
+        goal: z.string().trim().min(1).max(512),
+        projectId: z.string().max(64).optional(),
+        maxTurns: z.number().int().min(1).max(50).optional(),
+      },
+    },
+    async (input) => withErrorMapping(ctx, "job_create", { projectId: input.projectId }, async () => {
+      const job = await createDurableJob(goalsDirForContext(ctx), { ...input, goal: redact(input.goal) });
+      return makeResult({ ...job, loopId: job.id }, `Created job ${job.id}.`);
+    }),
+  );
+
+  registerTool(
+    "job_next",
+    {
+      title: "Read or edit a job's next steps",
+      description: "Read manual next steps and generated suggestions. Providing steps replaces the manual list; an empty list clears it.",
+      annotations: LOCAL_STATE_ANNOTATIONS,
+      inputSchema: {
+        loopId: z.string().regex(/^loop-[A-Za-z0-9.-]+$/).max(128).refine(id => !id.includes("..")),
+        steps: z.array(z.string().trim().min(1).max(300)).max(8).optional(),
+      },
+    },
+    async (input) => withErrorMapping(ctx, "job_next", { loopId: input.loopId }, async () => {
+      const file = path.join(goalsDirForContext(ctx), input.loopId + ".loop.json");
+      const job = await jobNextActions(file, input.steps?.map(step => redact(step)));
+      return makeResult({ loopId: job.id, manualNextActions: job.manualNextActions,
+        nextActions: job.nextActions, updatedAt: job.updatedAt }, `Next steps for ${job.id}.`);
+    }),
+  );
+
+  registerTool(
+    "job_transition",
+    {
+      title: "Change saved job state",
+      description: "Change a saved job state without recording a turn. Blocking requires a reason.",
+      annotations: LOCAL_STATE_ANNOTATIONS,
+      inputSchema: {
+        loopId: z.string().regex(/^loop-[A-Za-z0-9.-]+$/).max(128).refine(id => !id.includes("..")),
+        action: z.enum(["pause", "resume", "block", "complete", "cancel"]),
+        reason: z.string().max(1000).optional(),
+      },
+    },
+    async (input) => withErrorMapping(ctx, "job_transition", { loopId: input.loopId, action: input.action }, async () => {
+      const file = path.join(goalsDirForContext(ctx), input.loopId + ".loop.json");
+      const job = await transitionJobFile(file, input.action, input.reason ? redact(input.reason) : undefined);
+      return makeResult({ loopId: job.id, jobStatus: job.status, turnCount: job.turnCount,
+        availableActions: job.availableActions, statusReason: job.statusReason }, `Job state: ${job.status}`);
+    }),
+  );
+
+  registerTool(
     "goal_loop",
     {
       title: "Run local coding loop",
@@ -1245,7 +1351,7 @@ export function registerTools(server: unknown, ctx: ToolContext): void {
       },
     },
     async (input) => {
-      return withErrorMapping(ctx, "goal_loop", { ...input, goal: input.goal ? "[goal redacted]" : undefined }, async () => {
+      return withErrorMapping<Record<string, unknown>>(ctx, "goal_loop", { ...input, goal: input.goal ? "[goal redacted]" : undefined }, async () => {
         const resumed = input.resumeLatest ? await latestGoalLoop(ctx, input.projectId) : null;
         const seed = (input.goal ?? input.loopId ?? resumed?.loopId ?? input.lastResult ?? "local coding loop").trim();
         const loopId = input.loopId?.trim() || resumed?.loopId || loopIdFor(seed);
@@ -1259,91 +1365,102 @@ export function registerTools(server: unknown, ctx: ToolContext): void {
           typeof resumed?.payload.maxTurns === "number" && Number.isInteger(resumed.payload.maxTurns)
             ? resumed.payload.maxTurns
             : undefined;
-        const effectiveProjectId = input.projectId ?? resumedProjectId;
-        const maxTurns = input.maxTurns ?? resumedMaxTurns ?? 12;
         const loopFile = path.join(goalsDirForContext(ctx), `${loopId}.loop.json`);
-        let previousTurns = 0;
-        let existingTurns: unknown[] = [];
-        let existingStatus: unknown;
-        try {
-          const existing = JSON.parse(await fs.readFile(loopFile, "utf8")) as { turns?: unknown[]; status?: unknown };
-          existingTurns = Array.isArray(existing.turns) ? existing.turns : [];
-          previousTurns = existingTurns.length;
-          existingStatus = existing.status;
-        } catch {
-          existingTurns = [];
-          previousTurns = 0;
-          existingStatus = undefined;
+        if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(loopId) || loopId.includes("..")) {
+          throw new Error("Invalid loop ID");
         }
-        if (existingStatus === "canceled") {
-          throw new DomainError(
-            ErrorCode.JOB_CANCELED,
-            `Job ${loopId} is canceled. Run c2c job resume ${loopId} before continuing it.`,
-            { loopId },
-          );
+        const latestStatus = resumed && normalizeJobStatus(resumed.payload.status,
+          Array.isArray(resumed.payload.turns) ? resumed.payload.turns.length : 0, resumedMaxTurns);
+        if (input.resumeLatest && (latestStatus === "paused" || latestStatus === "blocked")) {
+          const job = await transitionJobFile(loopFile, "resume");
+          return makeResult({ loopId, jobStatus: job.status, turn: job.turnCount, resumed: true,
+            availableActions: job.availableActions }, `Job ${loopId} resumed.`);
         }
-        const turn = previousTurns + 1;
-        const remainingTurns = Math.max(0, maxTurns - turn);
-        const remoteWriteAvailable = !ctx.remote || isRemoteWriteEnabled();
-        const loopPreset = remoteWriteAvailable ? "full-write" : "read-only";
-        const nextActions = effectiveProjectId
-          ? [
-              `Call project_select with projectId=${effectiveProjectId}, preset=${loopPreset}, reason=loop ${loopId} turn ${turn}.`,
-              "Call project_rules and project_status if they are not already fresh in this chat.",
-              remoteWriteAvailable
-                ? "Read the smallest relevant context slice, apply one coherent patch/create batch, then run the closest verification command."
-                : "Read the smallest relevant context slice and report the proposed change; remote mutation is disabled until CHATGPT2CODEX_REMOTE_WRITE=1 is enabled locally.",
-              `Call goal_loop again with loopId=${loopId}, projectId=${effectiveProjectId}, maxTurns=${maxTurns}, and lastResult summarizing the batch.`,
-            ]
-          : [
-              "Call workspace_list_projects or workspace_refresh_index now.",
-              `Select the best matching project with project_select preset=${loopPreset}.`,
-              "Call project_rules and project_status.",
-              `Call goal_loop again with loopId=${loopId}, the selected projectId, maxTurns=${maxTurns}, and lastResult='project selected'.`,
-            ];
-        const doneRule =
-          "Stop only when the requested work is implemented and verified, a real blocker is proven, or a security/approval gate is hit.";
-        const jobStatus = input.jobStatus ?? (remainingTurns > 0 ? "active" : "paused");
-        const persistedNextActions =
-          jobStatus === "completed" || jobStatus === "blocked" ? [] : nextActions;
-        const payload = {
-          loopId,
-          goalPreview: input.goal ? redact(input.goal).slice(0, 1000) : undefined,
-          projectId: effectiveProjectId,
-          mode: input.mode ?? resumedMode ?? "implement",
-          maxTurns,
-          status: jobStatus,
-          sessionId: ctx.config.sessionId,
-          updatedAt: new Date().toISOString(),
-          turns: [
-            ...existingTurns,
-            {
-              turn,
-              at: new Date().toISOString(),
-              lastResult: input.lastResult ? redact(input.lastResult).slice(0, 1000) : undefined,
-              nextActions: persistedNextActions,
-            },
-          ],
-        };
-        await writeGoalLoop(ctx, loopId, payload);
-        return makeResult(
-          {
+        await fs.mkdir(path.dirname(loopFile), { recursive: true });
+        return withJobWriteLock(loopFile, async () => {
+          let existing: Record<string, unknown> | undefined;
+          try {
+            existing = JSON.parse(await fs.readFile(loopFile, "utf8")) as Record<string, unknown>;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          }
+          const effectiveProjectId = input.projectId ?? (typeof existing?.projectId === "string" ? existing.projectId : resumedProjectId);
+          const maxTurns = input.maxTurns ?? (typeof existing?.maxTurns === "number" ? existing.maxTurns : resumedMaxTurns) ?? 12;
+          const manualNextActions = readManualNextActions(existing?.manualNextActions);
+          const existingTurns: unknown[] = Array.isArray(existing?.turns) ? existing.turns : [];
+          const previousTurns = existingTurns.length;
+          const existingStatus = existing && normalizeJobStatus(existing.status, previousTurns,
+            typeof existing.maxTurns === "number" ? existing.maxTurns : undefined);
+          if (existingStatus === "canceled") {
+            throw new DomainError(
+              ErrorCode.JOB_CANCELED,
+              `Job ${loopId} is canceled. Create a new job to continue the work.`,
+              { loopId },
+            );
+          }
+          if (existingStatus === "completed" || existingStatus === "paused" || existingStatus === "blocked") {
+            throw new Error(`Job ${loopId} is ${existingStatus}. ${existingStatus === "completed" ? "Create a new job." : "Resume it before recording progress."}`);
+          }
+          if (input.jobStatus === "blocked" && !input.lastResult?.trim()) {
+            throw new Error("Blocking a job requires a reason in lastResult");
+          }
+          const turn = previousTurns + 1;
+          const remainingTurns = Math.max(0, maxTurns - turn);
+          const remoteWriteAvailable = !ctx.remote || isRemoteWriteEnabled();
+          const loopPreset = remoteWriteAvailable ? "full-write" : "read-only";
+          const nextActions = effectiveProjectId
+            ? [
+                `Call project_select with projectId=${effectiveProjectId}, preset=${loopPreset}, reason=loop ${loopId} turn ${turn}.`,
+                "Call project_rules and project_status if they are not already fresh in this chat.",
+                remoteWriteAvailable
+                  ? "Read the smallest relevant context slice, apply one coherent patch/create batch, then run the closest verification command."
+                  : "Read the smallest relevant context slice and report the proposed change; remote mutation is disabled until CHATGPT2CODEX_REMOTE_WRITE=1 is enabled locally.",
+                `Call goal_loop again with loopId=${loopId}, projectId=${effectiveProjectId}, maxTurns=${maxTurns}, and lastResult summarizing the batch.`,
+              ]
+            : [
+                "Call workspace_list_projects or workspace_refresh_index now.",
+                `Select the best matching project with project_select preset=${loopPreset}.`,
+                "Call project_rules and project_status.",
+                `Call goal_loop again with loopId=${loopId}, the selected projectId, maxTurns=${maxTurns}, and lastResult='project selected'.`,
+              ];
+          const doneRule =
+            "Stop only when the requested work is implemented and verified, a real blocker is proven, or a security/approval gate is hit.";
+          const jobStatus = input.jobStatus ?? statusAfterJobTurn(turn, maxTurns);
+          const persistedNextActions =
+            jobStatus === "completed" || jobStatus === "blocked" ? [] : nextActions;
+          const payload = {
             loopId,
-            resumed: Boolean(resumed),
-            jobStatus,
-            turn,
-            remainingTurns,
-            continueRequired: jobStatus === "active" && remainingTurns > 0,
-            nextActions: persistedNextActions,
-            loopRules: [
-              "Do one small inspect/edit/verify batch per action round.",
-              "Keep each tool call short; avoid silent long thinking turns.",
-              doneRule,
-              "This is local ChatGPT-driven tooling, not OpenAI Codex quota.",
-            ],
-          },
-          `Loop ${loopId} turn ${turn} ready. Execute the next action batch now, then call goal_loop again unless done or blocked.`,
-        );
+            manualNextActions,
+            goalPreview: input.goal ? redact(input.goal).slice(0, 1000) : existing?.goalPreview,
+            projectId: effectiveProjectId,
+            mode: input.mode ?? resumedMode ?? "implement",
+            maxTurns,
+            status: jobStatus,
+            ...(jobStatus === "blocked" && input.lastResult ? { statusReason: redact(input.lastResult).slice(0, 1000) } : {}),
+            sessionId: ctx.config.sessionId,
+          };
+          await writeJobTurn(loopFile, payload, existingTurns,
+            input.lastResult?.trim() ? redact(input.lastResult).slice(0, 1000) : undefined, persistedNextActions);
+          return makeResult(
+            {
+              loopId,
+              resumed: Boolean(resumed),
+              jobStatus,
+              turn,
+              remainingTurns,
+              continueRequired: jobStatus === "active" && remainingTurns > 0,
+              manualNextActions,
+              nextActions: persistedNextActions,
+              loopRules: [
+                "Do one small inspect/edit/verify batch per action round.",
+                "Keep each tool call short; avoid silent long thinking turns.",
+                doneRule,
+                "This is local ChatGPT-driven tooling, not OpenAI Codex quota.",
+              ],
+            },
+            `Loop ${loopId} turn ${turn} ready. Execute the next action batch now, then call goal_loop again unless done or blocked.`,
+          );
+        });
       });
     },
   );
@@ -1465,10 +1582,11 @@ export function registerTools(server: unknown, ctx: ToolContext): void {
     "workspace_list_projects",
     {
       title: "List workspace projects",
-      description: "List projects registered in the workspace, optionally filtered by name query.",
+      description: "List registered projects by default. Use view=discovered for unregistered projects in the workspace index, or view=all for both. Refresh the index if newly created projects are missing.",
       annotations: READ_ONLY_ANNOTATIONS,
       _meta: chatGptToolMeta("Listing workspace projects...", "Workspace projects listed"),
       inputSchema: {
+        view: z.enum(["registered", "discovered", "all"]).optional(),
         query: z.string().optional(),
         includeDirty: z.boolean().optional(),
         includeRecent: z.boolean().optional(),
@@ -1477,20 +1595,24 @@ export function registerTools(server: unknown, ctx: ToolContext): void {
     },
     async (input) => {
       return withErrorMapping(ctx, "workspace_list_projects", input, async () => {
-        let entries = await currentRegistry(ctx);
-        if (input.query && input.query.trim().length > 0) {
-          const norm = input.query.trim().toLowerCase();
-          entries = entries.filter(
-            (e) =>
-              e.name.toLowerCase().includes(norm) ||
-              e.projectId.toLowerCase().includes(norm) ||
-              e.aliases.some((a) => a.toLowerCase().includes(norm)),
-          );
-        }
-        const limit = input.limit ?? 100;
-        const projects = entries.slice(0, limit).map(toProject);
+        const view = input.view ?? "registered";
+        const registry = await currentRegistry(ctx);
+        const registered = await listRegisteredRepositories(ctx.config.runtimeConfigDir ?? defaultRuntimeConfigDir());
+        const query = input.query?.trim().toLowerCase();
+        const projects = [
+          ...(view === "discovered" ? [] : registered.map(repository => {
+            const entry = registry.find(project => project.projectId === repository.id && project.root === repository.root);
+            return { ...entry, ...repository, projectId: repository.id, aliases: entry?.aliases ?? [], source: "registered" };
+          })),
+          ...(view === "registered" ? [] : unregisteredProjects(registry, registered).map(project => ({
+            ...toProject(project), source: "discovered",
+          }))),
+        ].filter(project => {
+          return !query || [project.name, project.projectId, ...project.aliases].some(value => value.toLowerCase().includes(query));
+        }).slice(0, input.limit ?? 100);
         return makeResult(
-          { projects },
+          { view, projects, ...(view === "registered" && projects.length === 0
+            ? { hint: "Use workspace_list_projects with view=discovered or view=all to look beyond the registered catalog." } : {}) },
           `Found ${projects.length} project(s).`,
         );
       });
@@ -1618,8 +1740,8 @@ export function registerTools(server: unknown, ctx: ToolContext): void {
   registerTool(
     "project_select",
     {
-      title: "Select active project",
-      description: "Select (and lease) the active project by id/name for subsequent tool calls.",
+      title: "Select current session project",
+      description: "Select (and lease) the project for subsequent tool calls in the current MCP session.",
       annotations: LOCAL_STATE_ANNOTATIONS,
       _meta: chatGptToolMeta("Selecting active project...", "Active project selected"),
       inputSchema: {

@@ -6,7 +6,7 @@ import {
   durableJobLogs,
   listDurableJobs,
   readDurableJob,
-  setDurableJobStatus,
+  transitionDurableJob,
 } from "./jobs.js";
 
 describe("durable jobs", () => {
@@ -60,12 +60,17 @@ describe("durable jobs", () => {
       turns: [{ turn: 1, lastResult: "done slice", nextActions: ["verify"] }],
     });
 
-    const canceled = await setDurableJobStatus(stateDir, "loop-200-b", "canceled");
+    await expect(transitionDurableJob(stateDir, "loop-200-b", "block")).rejects.toThrow("requires a reason");
+    const blocked = await transitionDurableJob(stateDir, "loop-200-b", "block", "Test dependency unavailable");
+    expect(blocked?.statusReason).toBe("Test dependency unavailable");
+    expect(blocked?.availableActions).toEqual(["resume", "cancel"]);
+    const resumed = await transitionDurableJob(stateDir, "loop-200-b", "resume");
+    expect(resumed?.status).toBe("active");
+    const canceled = await transitionDurableJob(stateDir, "loop-200-b", "cancel");
     expect(canceled?.status).toBe("canceled");
     expect(canceled?.turnCount).toBe(1);
 
-    const resumed = await setDurableJobStatus(stateDir, "loop-200-b", "active");
-    expect(resumed?.status).toBe("active");
+    await expect(transitionDurableJob(stateDir, "loop-200-b", "resume")).rejects.toThrow("canceled");
     expect((await readDurableJob(stateDir, "loop-200-b"))?.lastResult).toBe("done slice");
   });
 

@@ -2,13 +2,14 @@ mod cli_health;
 mod cli_operations;
 mod public_health;
 mod managed_cli;
+mod owner_token_vault;
 mod cli_parity;
+mod ci_perf;
 mod catalog;
 mod ui_actions;
 mod owned_repository_picker;
 mod migration;
 mod migration_backup;
-mod cutover_readiness;
 #[cfg(target_os = "windows")]
 mod tray_lifecycle;
 #[cfg(target_os = "windows")]
@@ -45,9 +46,6 @@ mod cutover_transaction_fixture;
 mod cutover_file_fixture;
 
 use serde::Serialize;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,72 +57,39 @@ struct RuntimeHealth {
     details: String,
 }
 
-fn probe_local_runtime(port: u16) -> RuntimeHealth {
-    let endpoint = format!("http://127.0.0.1:{port}/mcp");
-    let mut snapshot = RuntimeHealth {
-        online: false,
+fn cli_health_view(port: u16) -> Result<RuntimeHealth, String> {
+    // The CLI is the sole authority for Health/PID/endpoint checks. This is
+    // only a presentation adapter, not a second localhost probe.
+    let args = ["health", "--instance", managed_cli::INSTANCE, "--local-only"]
+        .iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+    let raw = managed_cli::parity_cli(&args, false, false, false, true)?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|_| "CLI Health 응답이 JSON이 아닙니다.")?;
+    let healthy = value["healthy"].as_bool()
+        .ok_or("CLI Health의 healthy 값이 올바르지 않습니다.")?;
+    if value["instance"] != managed_cli::INSTANCE {
+        return Err("요청한 MCP 인스턴스의 응답이 아닙니다.".into());
+    }
+    let actual_port = value["port"].as_u64()
+        .and_then(|v| u16::try_from(v).ok()).unwrap_or(port);
+    Ok(RuntimeHealth {
+        online: healthy,
         service: "ChatGPT To Codex".into(),
-        port,
-        endpoint,
-        details: "연결되지 않음".into(),
-    };
-
-    // Deliberately limit health probes to localhost. Never accept arbitrary
-    // endpoints or fetch Owner Tokens from a public tunnel.
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = match TcpStream::connect_timeout(&address, Duration::from_millis(1100)) {
-        Ok(stream) => stream,
-        Err(_) => {
-            snapshot.details = "해당 포트에서 로컬 C2C 서버를 찾을 수 없습니다.".into();
-            return snapshot;
-        }
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(1100)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(1100)));
-    if stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        snapshot.details = "서버에 상태 요청을 보내지 못했습니다.".into();
-        return snapshot;
-    }
-    let mut response = Vec::new();
-    // Bound reads and timeout even if a non-C2C service listens on the port.
-    let mut buf = [0u8; 2048];
-    while response.len() < 8192 {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => response.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-    }
-    let raw = String::from_utf8_lossy(&response);
-    if !raw.starts_with("HTTP/1.1 200 ") && !raw.starts_with("HTTP/1.0 200 ") {
-        snapshot.details = "해당 포트의 HTTP 응답이 C2C Health 형식이 아닙니다.".into();
-        return snapshot;
-    }
-    let Some((_, body)) = raw.split_once("\r\n\r\n") else {
-        snapshot.details = "상태 응답을 파싱할 수 없습니다.".into();
-        return snapshot;
-    };
-    match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(value) if value["ok"] == true && value["name"] == "chatgpt2codex" => {
-            snapshot.online = true;
-            snapshot.details = "로컬 MCP 서버가 정상 응답 중입니다.".into();
-        }
-        _ => snapshot.details = "해당 포트는 C2C 서버로 확인되지 않았습니다.".into(),
-    }
-    snapshot
+        port: actual_port,
+        endpoint: format!("http://127.0.0.1:{actual_port}/mcp"),
+        details: if healthy {
+            "CLI에서 로컬 MCP Health를 확인했습니다."
+        } else {
+            "CLI에서 로컬 MCP가 중지되었거나 응답하지 않는 것으로 확인했습니다."
+        }.into(),
+    })
 }
 
 #[tauri::command]
 async fn runtime_health(port: u16) -> Result<RuntimeHealth, String> {
-    // A synchronous TCP probe must not block the Tauri UI event loop.
-    tauri::async_runtime::spawn_blocking(move || probe_local_runtime(port))
-        .await
-        .map_err(|error| format!("로컬 상태 검사에 실패했습니다: {error}"))
+    tauri::async_runtime::spawn_blocking(move || cli_health_view(port))
+        .await.map_err(|_| "CLI Health 조회가 중단됐습니다.".to_string())?
 }
-
 pub fn run() {
     let builder = tauri::Builder::default();
     // Register before any other plugin / setup. A second Windows Tauri
@@ -144,26 +109,28 @@ pub fn run() {
         // legacy WinForms lifecycle actions are registered here.
         .setup(|app| {
             #[cfg(target_os = "windows")]
-            tray_lifecycle::setup(app)?;
+            {
+                tray_lifecycle::setup(app)?;
+                // Start integrity verification as soon as the process starts,
+                // without blocking first paint. The existing Windows cache
+                // serializes concurrent calls and keeps the verified files
+                // write-locked; an early GUI request cannot bypass the check.
+                tauri::async_runtime::spawn_blocking(|| {
+                    let started = std::time::Instant::now();
+                    let succeeded = managed_cli::verify_preview_bundle().is_ok();
+                    ci_perf::record_bundle_prewarm(
+                        started.elapsed().as_secs_f64() * 1000.0,
+                        succeeded,
+                    );
+                });
+            }
             Ok(())
         })
         .on_window_event(|_window, _event| {
             #[cfg(target_os = "windows")]
             tray_lifecycle::on_window_event(_window, _event);
         })
-        .invoke_handler(tauri::generate_handler![runtime_health, cli_health::inspect_cli_health, cli_operations::inspect_cli_logs, cli_operations::close_preview_window, cli_operations::close_preview_with_owned_mcp, public_health::inspect_public_tunnel_health, public_health::inspect_owned_public_tunnel_health, managed_cli::manage_owned_cli, cli_parity::run_owned_cli_parity, managed_cli::unregister_owned_repository, owned_repository_picker::pick_owned_repository_folder, owned_repository_picker::register_owned_picked_repository, owned_repository_picker::cancel_owned_picked_repository, catalog::inspect_owned_catalog, ui_actions::hide_preview_window, ui_actions::open_trusted_link, migration::inspect_legacy_migration, migration::save_legacy_settings_snapshot, migration_backup::inspect_credential_backup, migration_backup::create_credential_backup, migration_backup::rehearse_credential_restore, cutover_readiness::inspect_cutover_readiness, startup::inspect_preview_autostart, startup::set_preview_autostart])
+        .invoke_handler(tauri::generate_handler![runtime_health, cli_operations::close_preview_with_owned_mcp, public_health::inspect_owned_public_tunnel_health, public_health::read_owned_public_diagnostics, managed_cli::manage_owned_cli, managed_cli::export_owned_config, managed_cli::preview_owned_config_import, managed_cli::apply_owned_config_import, managed_cli::cancel_owned_config_import, managed_cli::set_owned_port, managed_cli::inspect_owned_named_tunnel, managed_cli::set_owned_named_tunnel, managed_cli::copy_owned_owner_token, managed_cli::register_owned_owner_token, cli_parity::run_owned_cli_parity, cli_parity::check_owned_cli_console, cli_parity::run_owned_cli_console, ci_perf::ci_perf_enabled, ci_perf::ci_perf_prewarm, ci_perf::ci_perf_submit, managed_cli::unregister_owned_repository, managed_cli::register_owned_discovered_repository, owned_repository_picker::pick_python_executable, owned_repository_picker::pick_owned_repository_folder, owned_repository_picker::register_owned_picked_repository, owned_repository_picker::cancel_owned_picked_repository, catalog::inspect_owned_catalog, ui_actions::hide_preview_window, tray_lifecycle::update_tray_mcp_menu, startup::inspect_preview_autostart, startup::set_preview_autostart])
         .run(tauri::generate_context!())
         .expect("failed to start ChatGPT To Codex desktop");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_port_returns_offline() {
-        let result = probe_local_runtime(0);
-        assert!(!result.online);
-        assert!(result.endpoint.contains("127.0.0.1:0"));
-    }
 }

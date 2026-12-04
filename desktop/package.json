@@ -7,9 +7,10 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "icon": "tauri icon ../assets/chatgpt2codex-icon.png --output src-tauri/icons",
+    "icon": "tauri icon src/app-logo.svg --output src-tauri/icons",
     "tauri:dev": "tauri dev",
-    "tauri:build": "tauri build"
+    "tauri:build": "tauri build",
+    "tauri:build:shared": "tauri build --features shared-cli --no-bundle --config src-tauri/tauri.release.nsis.conf.json"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

@@ -6,10 +6,11 @@ export type TunnelMode = "none" | "cloudflare";
 
 export interface RuntimeSettings {
   workspace?: string;
-  repository?: string;
+  repository?: string | null;
   host?: string;
   port?: number;
   publicHostname?: string;
+  publicAddressMode?: "quick" | "named";
   tunnel?: TunnelMode;
   tunnelName?: string;
 }
@@ -50,7 +51,9 @@ function validateSettings(value: unknown): RuntimeSettings {
     if (typeof raw.workspace !== "string" || !raw.workspace.trim()) throw new Error("workspace must be a non-empty string");
     out.workspace = raw.workspace;
   }
-  if (raw.repository !== undefined) {
+  if (raw.repository === null) {
+    out.repository = null;
+  } else if (raw.repository !== undefined) {
     if (typeof raw.repository !== "string" || !raw.repository.trim()) throw new Error("repository must be a non-empty string");
     out.repository = raw.repository.trim();
   }
@@ -69,6 +72,12 @@ function validateSettings(value: unknown): RuntimeSettings {
       throw new Error("publicHostname must be a non-empty string");
     }
     out.publicHostname = raw.publicHostname;
+  }
+  if (raw.publicAddressMode !== undefined) {
+    if (raw.publicAddressMode !== "quick" && raw.publicAddressMode !== "named") {
+      throw new Error("publicAddressMode must be quick or named");
+    }
+    out.publicAddressMode = raw.publicAddressMode;
   }
   if (raw.tunnel !== undefined) {
     if (raw.tunnel !== "none" && raw.tunnel !== "cloudflare") throw new Error("tunnel must be none or cloudflare");
@@ -108,6 +117,10 @@ export async function readRuntimeConfig(configDir: string): Promise<RuntimeConfi
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return emptyConfig();
     throw err;
   }
+  return parseRuntimeConfig(parsed);
+}
+
+export function parseRuntimeConfig(parsed: unknown): RuntimeConfigFile {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid c2c config");
   const raw = parsed as Record<string, unknown>;
   if (raw.version !== 1) throw new Error("unsupported c2c config version");
@@ -116,7 +129,7 @@ export async function readRuntimeConfig(configDir: string): Promise<RuntimeConfi
   if (instancesRaw !== undefined && (!instancesRaw || typeof instancesRaw !== "object" || Array.isArray(instancesRaw))) {
     throw new Error("instances must be an object");
   }
-  const instances: Record<string, RuntimeSettings> = {};
+  const instances: Record<string, RuntimeSettings> = Object.create(null);
   for (const [name, settings] of Object.entries((instancesRaw ?? {}) as Record<string, unknown>)) {
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) throw new Error("invalid instance name in config: " + name);
     instances[name] = validateSettings(settings);
@@ -128,7 +141,7 @@ export async function writeRuntimeConfig(configDir: string, config: RuntimeConfi
   const normalized: RuntimeConfigFile = {
     version: 1,
     defaults: validateSettings(config.defaults),
-    instances: {},
+    instances: Object.create(null),
   };
   for (const [name, settings] of Object.entries(config.instances)) {
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) throw new Error("invalid instance name in config: " + name);
@@ -169,6 +182,7 @@ export async function setRuntimeConfigValue(
   const [field, typedValue] = parsed;
   const target = instance ? (config.instances[instance] ??= {}) : config.defaults;
   (target as Record<string, unknown>)[field] = typedValue;
+  if (field === "publicHostname") target.publicAddressMode = "named";
   await writeRuntimeConfig(configDir, config);
   return config;
 }
@@ -184,6 +198,7 @@ export async function unsetRuntimeConfigValue(
   const [field] = parsed;
   const target = instance ? config.instances[instance] : config.defaults;
   if (target) delete (target as Record<string, unknown>)[field];
+  if (field === "publicHostname" && target) delete target.publicAddressMode;
   if (instance && target && Object.keys(target).length === 0) delete config.instances[instance];
   await writeRuntimeConfig(configDir, config);
   return config;

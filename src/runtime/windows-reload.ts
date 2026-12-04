@@ -15,10 +15,15 @@ import { createConnection, createServer, type Socket } from "node:net";
 import path from "node:path";
 import type { RuntimeInstanceRecord } from "./instances.js";
 
-const MAX_PACKET = 4096;
+const MAX_PACKET = 8192;
 const TIMEOUT_MS = 18_000;
+const PUBLIC_TIMEOUT_MS = 65_000;
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
+
+export type PublicControlRequest = { operation: "public-disable" } | {
+  operation: "public-enable"; hostname?: string; tunnelName?: string; credential?: string;
+};
 
 interface ControlDescriptor {
   version: 1;
@@ -61,6 +66,7 @@ export async function startWindowsReloadControl(
   stateDir: string,
   record: RuntimeInstanceRecord,
   onReload: () => Promise<void>,
+  onPublicChange?: (request: PublicControlRequest) => Promise<void>,
 ): Promise<() => Promise<void>> {
   if (process.platform !== "win32") throw new Error("Windows reload control requires Windows");
   if (record.pid !== process.pid) throw new Error("reload server must own its runtime PID");
@@ -90,14 +96,15 @@ export async function startWindowsReloadControl(
       const end = bytes.indexOf(10);
       if (end < 0) return;
       received = true;
-      let request: { operation?: unknown; capability?: unknown };
+      let request: { operation?: unknown; capability?: unknown; hostname?: unknown; tunnelName?: unknown; credential?: unknown };
       try {
         request = JSON.parse(bytes.subarray(0, end).toString("utf8")) as typeof request;
       } catch {
         socket.end('{"ok":false,"error":"invalid request"}\n');
         return;
       }
-      if (request.operation !== "reload" || !capabilityMatches(request.capability, descriptor.capability)) {
+      if (!request || !capabilityMatches(request.capability, descriptor.capability) ||
+          (request.operation !== "reload" && request.operation !== "public-enable" && request.operation !== "public-disable")) {
         socket.end('{"ok":false,"error":"unauthorized"}\n');
         return;
       }
@@ -106,12 +113,25 @@ export async function startWindowsReloadControl(
         return;
       }
       reloading = true;
-      void onReload()
+      socket.setTimeout(request.operation === "reload" ? TIMEOUT_MS : PUBLIC_TIMEOUT_MS, () => socket.destroy());
+      const operation = request.operation;
+      void (async () => {
+        if (operation === "reload") return onReload();
+        if (!onPublicChange) throw new Error("live public control is unavailable");
+        if (operation === "public-disable") return onPublicChange({ operation });
+        const { hostname, tunnelName, credential } = request;
+        if ((hostname !== undefined && (typeof hostname !== "string" || hostname.length > 253 || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(hostname))) ||
+            (tunnelName !== undefined && (typeof tunnelName !== "string" || !/^[a-z0-9_.-]{1,128}$/i.test(tunnelName))) ||
+            (credential !== undefined && (typeof credential !== "string" || !/^[a-z0-9_+/=.-]{20,4096}$/i.test(credential)))) {
+          throw new Error("invalid tunnel settings");
+        }
+        return onPublicChange({ operation, hostname, tunnelName, credential });
+      })()
         .then(() => socket.end(JSON.stringify({
-          ok: true, reloaded: true, instance: record.name, pid: record.pid,
+          ok: true, reloaded: operation === "reload", operation, instance: record.name, pid: record.pid,
           scope: ["profiles", "repositories"],
         }) + "\n"))
-        .catch(() => socket.end('{"ok":false,"error":"live catalog refresh failed"}\n'))
+        .catch(() => socket.end(JSON.stringify({ ok: false, error: operation === "reload" ? "live catalog refresh failed" : "live tunnel change failed; see server logs" }) + "\n"))
         .finally(() => { reloading = false; });
     });
   });
@@ -151,6 +171,7 @@ export async function startWindowsReloadControl(
 export async function requestWindowsReloadControl(
   stateDir: string,
   record: RuntimeInstanceRecord,
+  request: PublicControlRequest | { operation: "reload" } = { operation: "reload" },
 ): Promise<void> {
   if (process.platform !== "win32") throw new Error("Windows reload control requires Windows");
   let descriptor: ControlDescriptor;
@@ -175,10 +196,10 @@ export async function requestWindowsReloadControl(
       if (error) reject(error);
       else resolve();
     }
-    socket.setTimeout(TIMEOUT_MS, () => finish(new Error("Windows reload response timed out")));
+    socket.setTimeout(request.operation === "reload" ? TIMEOUT_MS : PUBLIC_TIMEOUT_MS, () => finish(new Error("Windows runtime control response timed out")));
     socket.on("error", () => finish(new Error("Windows reload named pipe is unreachable")));
     socket.on("connect", () => {
-      socket.write(JSON.stringify({ operation: "reload", capability: descriptor.capability }) + "\n");
+      socket.write(JSON.stringify({ ...request, capability: descriptor.capability }) + "\n");
     });
     socket.on("data", (chunk: Buffer) => {
       response = Buffer.concat([response, chunk]);
@@ -190,9 +211,9 @@ export async function requestWindowsReloadControl(
       if (end < 0) return;
       try {
         const result = JSON.parse(response.subarray(0, end).toString("utf8")) as {
-          ok?: unknown; reloaded?: unknown; instance?: unknown; pid?: unknown; error?: unknown;
+          ok?: unknown; reloaded?: unknown; operation?: unknown; instance?: unknown; pid?: unknown; error?: unknown;
         };
-        if (result.ok !== true || result.reloaded !== true ||
+        if (result.ok !== true || (request.operation === "reload" ? result.reloaded !== true : result.operation !== request.operation) ||
             result.instance !== record.name || result.pid !== record.pid) {
           finish(new Error("Windows reload was not acknowledged: " +
             (typeof result.error === "string" ? result.error.slice(0, 120) : "invalid response")));
