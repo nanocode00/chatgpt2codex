@@ -12,6 +12,7 @@ export interface RuntimeInstanceRecord {
   entrypoint?: string;
   serverLogPath?: string;
   tunnelPid?: number;
+  tunnelStartedAt?: number;
   tunnelMode?: "none" | "cloudflare";
   tunnelLogPath?: string;
   workspace: string;
@@ -65,6 +66,7 @@ export async function readRuntimeInstance(stateDir: string, name: string): Promi
       (raw.serverLogPath !== undefined && typeof raw.serverLogPath !== "string") ||
       (raw.tunnelPid !== undefined &&
         (typeof raw.tunnelPid !== "number" || !Number.isInteger(raw.tunnelPid) || raw.tunnelPid <= 0)) ||
+      (raw.tunnelStartedAt !== undefined && (!Number.isFinite(raw.tunnelStartedAt) || raw.tunnelStartedAt <= 0)) ||
       (raw.tunnelMode !== undefined && raw.tunnelMode !== "none" && raw.tunnelMode !== "cloudflare") ||
       (raw.tunnelLogPath !== undefined && typeof raw.tunnelLogPath !== "string") ||
       typeof raw.workspace !== "string" ||
@@ -223,7 +225,7 @@ export function tunnelCommandMatchesRecord(
 
 export function windowsTunnelMatchesRecord(record: RuntimeInstanceRecord, snapshot: WindowsProcessSnapshot): boolean {
   if (!snapshot.commandLine || !snapshot.executablePath ||
-      !processStartMatchesRecord(record, snapshot.creationTimeUtc)) return false;
+      !processStartMatchesRecord({ ...record, startedAt: record.tunnelStartedAt ?? record.startedAt }, snapshot.creationTimeUtc)) return false;
   const argv = expectedExecutable(snapshot.commandLine, snapshot.executablePath, "cloudflared.exe");
   return argv.length > 0 && tunnelCommandMatchesRecord(record, argv, "win32");
 }

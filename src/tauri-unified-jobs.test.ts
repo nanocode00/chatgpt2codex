@@ -68,8 +68,9 @@ describe("Tauri durable job management", () => {
     expect(permittedJobAction("completed", "cancel")).toBe(false);
     const ui = readFileSync("desktop/src/JobsScreen.tsx", "utf8");
     expect(ui).toContain("에이전트를 실행하거나 중지하지 않습니다.");
-    expect(ui).toContain('window.confirm(');
-    expect(ui).toContain('operation: action === "resume" ? "job-resume" : "job-cancel"');
+    expect(ui).toContain('dialog.showModal()');
+    expect(ui).toContain('void transition(confirmation.action);');
+    expect(ui).toContain('operation: `job-${action}`');
   });
   it("limits logs and masks common embedded credentials", () => {
     const rendered = safeTurnPreview({ token: "very-secret", body: "Bearer abc.xyz", notes: "ok" });
@@ -78,11 +79,11 @@ describe("Tauri durable job management", () => {
     expect(rendered).toContain("ok");
     expect(safeTurnPreview({ long: "a".repeat(8000) }).length).toBeLessThanOrEqual(4000);
   });
-  it("keeps a three-item scroll catalog and a dedicated Jobs navigation entry", () => {
+  it("keeps a scrollable catalog that can stretch alongside job details and a dedicated Jobs navigation entry", () => {
     const css = readFileSync("desktop/src/jobs.css", "utf8");
     const screen = readFileSync("desktop/src/JobsScreen.tsx", "utf8");
     const app = readFileSync("desktop/src/App.tsx", "utf8");
-    expect(css).toContain(".jobs-items{display:flex;flex-direction:column;gap:5px;height:202px;min-height:202px;max-height:202px");
+    expect(css).toMatch(/\.jobs-items\{[^}]*flex:1 1 202px[^}]*overflow-y:auto/);
     expect(css).toContain("@container jobs");
     expect(screen).toContain("role=\"region\" aria-label=\"작업 목록 스크롤 영역\"");
     expect(app).toContain('{ name: "jobs", label: "작업"');

@@ -1,23 +1,28 @@
-import { useState } from "react";
+import { HelpTooltip } from "./HelpTooltip";
+import { useEffect, useRef, useState } from "react";
 import {
-  Activity, ArrowRight, CheckCircle2, ChevronDown, ClipboardCopy, Cloud, Globe2,
-  HardDrive, KeyRound, LockKeyhole, Play, RotateCw,
-  ShieldCheck, Square, TerminalSquare, TriangleAlert
+  Activity, ArrowRight, CheckCircle2, ChevronDown, ClipboardCopy, Globe2,
+  KeyRound, LockKeyhole, Play, RotateCw,
+  Square, TerminalSquare, TriangleAlert
 } from "lucide-react";
 import { publicView, runtimeView, startAction } from "./dashboard-state";
-import type { ManagedAction, ManagedResult, PublicTunnelHealth } from "./runtime";
+import { inspectOwnedNamedTunnel, runOwnedCliParity, setOwnedNamedTunnel, type ManagedAction, type ManagedResult, type PublicTunnelHealth } from "./runtime";
 import { useScreenBusy } from "./use-screen-busy";
 import "./connections.css";
 
 interface ConnectionsSecurityProps {
   onBusyChange?: (waiting: boolean) => void;
   native: boolean;
+  port: number;
+  portBusy: boolean;
+  onSavePort: (value: string) => Promise<void>;
   owned: ManagedResult | null;
   ownedBusy: boolean;
   ownedError: string;
   ownerTokenPending: boolean;
   tokenCopyAvailable: boolean;
   publicPreferred: boolean;
+  autoRefresh: boolean;
   publicHealth: PublicTunnelHealth | null;
   publicChecking: boolean;
   onManagedAction: (action: ManagedAction) => void;
@@ -33,8 +38,8 @@ interface ConnectionsSecurityProps {
 /** Inspect only the dedicated Tauri-managed instance, never the legacy/default probe. */
 export function ConnectionsSecurityScreen({
   onBusyChange,
-  native, owned, ownedBusy, ownedError, ownerTokenPending, tokenCopyAvailable,
-  publicPreferred, publicHealth, publicChecking,
+  native, port, portBusy, onSavePort, owned, ownedBusy, ownedError, ownerTokenPending, tokenCopyAvailable,
+  publicPreferred, autoRefresh, publicHealth, publicChecking,
   onManagedAction, onTogglePublic, onCopyPublic, onCopyToken,
   onCopyStoredToken, onRegisterToken, onNotify, onDiagnostics
 }: ConnectionsSecurityProps) {
@@ -42,18 +47,96 @@ export function ConnectionsSecurityScreen({
   const running = state === "online";
   const available = native && owned?.available === true;
   const ready = available && owned?.ready === true;
-  const runtimeBusy = ownedBusy;
+  const reloadDialog = useRef<HTMLDialogElement>(null);
+  const [reloadBusy, setReloadBusy] = useState(false);
+  const [reloadError, setReloadError] = useState("");
+  const runtimeBusy = ownedBusy || reloadBusy;
   const exposed = running && owned?.tunnelRunning === true && !!owned.publicConnector;
   const publicState = publicView(owned, publicHealth);
-  const canToggle = available && !runtimeBusy && owned?.tunnelCapable === true && !running;
+  const canToggle = available && !runtimeBusy && (exposed || owned?.tunnelCapable === true);
   const nextPublic = !running && publicPreferred;
   const [knownToken, setKnownToken] = useState("");
   const [tokenImportOpen, setTokenImportOpen] = useState(false);
   const [tokenBusy, setTokenBusy] = useState(false);
   useScreenBusy(onBusyChange, tokenBusy || runtimeBusy || publicChecking);
   const [tokenError, setTokenError] = useState("");
-  const [securityExpanded, setSecurityExpanded] = useState(false);
-  const endpoint = "http://127.0.0.1:" + (owned?.port ?? 7979) + "/mcp";
+  const endpoint = "http://127.0.0.1:" + port + "/mcp";
+  const configuredPort = owned?.configuredPort ?? port;
+
+  async function reloadServerSettings() {
+    if (!native || !owned?.running || runtimeBusy || !reloadDialog.current?.open) return;
+    setReloadBusy(true);
+    setReloadError("");
+    try {
+      const { json } = await runOwnedCliParity({ operation: "reload" });
+      if (!json || typeof json !== "object" || !("reloaded" in json) || json.reloaded !== true) {
+        throw new Error("서버에서 설정을 다시 읽었다는 응답을 받지 못했습니다.");
+      }
+      reloadDialog.current?.close();
+      onNotify("서버 설정을 다시 읽었습니다.");
+    } catch (error) {
+      setReloadError(String(error instanceof Error ? error.message : error).slice(0, 340));
+    } finally {
+      setReloadBusy(false);
+    }
+  }
+
+  const domainDialog = useRef<HTMLDialogElement>(null);
+  const [namedHost, setNamedHost] = useState<string | null>(null);
+  const [domainMode, setDomainMode] = useState<"quick" | "named">("quick");
+  const [domainDraft, setDomainDraft] = useState("");
+  const [domainToken, setDomainToken] = useState("");
+  const [domainBusy, setDomainBusy] = useState(false);
+  const [domainError, setDomainError] = useState("");
+  useEffect(() => {
+    if (!native) return;
+    let active = true;
+    void inspectOwnedNamedTunnel().then(host => {
+      if (active) setNamedHost(host);
+    }).catch(error => {
+      if (active) setDomainError(typeof error === "string" ? error : "공개 주소 설정을 불러오지 못했습니다.");
+    });
+    return () => { active = false; };
+  }, [native]);
+
+  function closeDomain() {
+    setDomainToken("");
+    domainDialog.current?.close();
+  }
+
+  async function saveDomain(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (domainBusy || runtimeBusy || running) return;
+    setDomainBusy(true);
+    setDomainError("");
+    try {
+      const host = await setOwnedNamedTunnel(domainMode === "named" ? domainDraft.trim() : null,
+        domainMode === "named" ? domainToken.trim() : null);
+      setNamedHost(host);
+      closeDomain();
+      onNotify("공개 주소 설정을 저장했습니다.");
+    } catch (error) {
+      setDomainError(typeof error === "string" ? error : "공개 주소 설정을 저장하지 못했습니다.");
+    } finally {
+      setDomainBusy(false);
+    }
+  }
+
+  const portDialog = useRef<HTMLDialogElement>(null);
+  const [portDraft, setPortDraft] = useState("");
+  const [portError, setPortError] = useState("");
+
+  async function applyPort(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (portBusy || ownedBusy) return;
+    setPortError("");
+    try {
+      await onSavePort(portDraft);
+      portDialog.current?.close();
+    } catch (error) {
+      setPortError(error instanceof Error ? error.message : "포트를 변경하지 못했습니다.");
+    }
+  }
   const publicValue = exposed ? owned?.publicConnector ?? "" : "";
   const publicStatus =
     exposed ? publicChecking || publicState === "unchecked" ? "외부 HTTPS 확인 중" :
@@ -93,31 +176,15 @@ export function ConnectionsSecurityScreen({
 
   function requestPublicToggle() {
     if (!canToggle) return;
-    onTogglePublic(!publicPreferred);
+    onTogglePublic(running ? !exposed : !publicPreferred);
   }
 
   return <div className="connections-root">
     <header className="connections-heading screen-heading">
       <div>
         <h1>연결</h1>
-        <p>로컬 MCP·외부 공개와 인증을 관리합니다.</p>
       </div>
     </header>
-
-    <section className="connections-overview" aria-label="연결 현황">
-      <div>
-        <HardDrive size={18}/><strong>{localStatus}</strong>
-        <span>Tauri 전용 · {owned?.instance ?? "tauri-preview-v1"}</span>
-      </div>
-      <div>
-        <Cloud size={18}/><strong>{publicStatus}</strong>
-        <span>{exposed ? "Cloudflare Quick Tunnel" : "외부에 노출된 주소 없음"}</span>
-      </div>
-      <div>
-        <ShieldCheck size={18}/><strong>{ownerTokenPending ? "새 토큰 복사 필요" : ready ? "인증 준비됨" : "인증 설정 필요"}</strong>
-        <span>OAuth 연결 승인은 별도</span>
-      </div>
-    </section>
 
     {ownedError && <div className="connections-error" role="alert">
       <TriangleAlert size={17}/><span>{ownedError}</span>
@@ -135,6 +202,9 @@ export function ConnectionsSecurityScreen({
           <button type="button" aria-label="로컬 MCP URL 복사"
             onClick={() => { void copyLocal(); }}><ClipboardCopy size={16}/></button>
         </div>
+        {running && configuredPort !== port && <p className="connections-caution" role="status">
+          현재 포트 {port} · 다음 시작 포트 {configuredPort}
+        </p>}
         <div className="connections-actions connections-lifecycle-actions" aria-label="MCP 실행 제어">
           {running ? (
             <button type="button" className="connections-button primary"
@@ -152,89 +222,97 @@ export function ConnectionsSecurityScreen({
             disabled={!running || runtimeBusy} onClick={() => onManagedAction("restart")}>
             <RotateCw size={16}/> 재시작
           </button>
+          <button type="button" className="connections-button secondary" disabled={!running || !native || runtimeBusy}
+            onClick={() => { setReloadError(""); reloadDialog.current?.showModal(); }}>
+            설정 다시 읽기
+          </button>
+          <button type="button" className="connections-button secondary"
+            disabled={!available || runtimeBusy}
+            onClick={() => {
+              setPortDraft(String(configuredPort));
+              setPortError("");
+              portDialog.current?.showModal();
+            }}>포트 변경</button>
         </div>
       </section>
 
       <section className="connections-card connections-external" aria-labelledby="connections-external-heading">
         <div className="connections-card-heading">
-          <div><Globe2 size={19}/><h2 id="connections-external-heading">외부 연결 · Cloudflare</h2></div>
+          <div><Globe2 size={19}/><h2 id="connections-external-heading">외부 연결</h2></div>
           <span className="connections-pill">{publicStatus}</span>
         </div>
+        <div className="connections-domain-row">
+          <span>공개 주소 · {namedHost || "임시 주소"}</span>
+          <button type="button" className="connections-button secondary" disabled={!available || runtimeBusy || running || domainBusy}
+            onClick={() => {
+              setDomainMode(namedHost ? "named" : "quick");
+              setDomainDraft(namedHost ?? "");
+              setDomainToken("");
+              setDomainError("");
+              domainDialog.current?.showModal();
+            }}>공개 주소 설정</button>
+        </div>
         <div className="connections-toggle-row">
-          <div><strong>Quick Tunnel 공개</strong>
-            <p>{running ? exposed ? "현재 전용 MCP가 외부에 공개되어 있습니다." :
-              "현재 MCP는 로컬에서만 실행 중입니다." :
-              publicPreferred ? "다음 MCP 시작 시 공개합니다." : "다음 MCP 시작은 로컬 전용입니다."}</p>
+          <div className="connections-label-help"><strong>외부 공개</strong>
+            {running && owned?.tunnelCapable && <HelpTooltip topic="외부 공개">로컬 MCP를 유지한 채 외부 연결만 켜거나 끕니다.</HelpTooltip>}
           </div>
           <button type="button" role="switch"
             aria-label="Cloudflare 외부 공개 설정"
             aria-checked={running ? exposed : publicPreferred}
             className={"connections-switch " + ((running ? exposed : publicPreferred) ? "enabled" : "")}
             disabled={!canToggle} onClick={requestPublicToggle}
-            title={running ? "실행 중 전환은 OAuth URL 동기화 지원 후 활성화됩니다." : "다음 MCP 시작 시 적용"}
           ><span/></button>
         </div>
-        {running && <p className="connections-caution">
-          실행 중 외부 공개 전환은 아직 지원하지 않습니다. MCP 실행 상태를 유지한 터널 연결·해제와
-          OAuth 주소 동기화가 검증되기 전까지 스위치는 잠겨 있습니다.
-        </p>}
-        {!owned?.tunnelCapable && <p className="connections-caution">검증된 Cloudflare 런타임이 없어 공개 연결을 사용할 수 없습니다.</p>}
-        <label className="connections-field-label" htmlFor="connections-public-url">ChatGPT용 공개 MCP URL</label>
+        {owned?.tunnelCapable === false && <p className="connections-caution">Cloudflare 터널을 사용할 수 없습니다.</p>}
+        <div className="connections-label-help">
+          <label className="connections-field-label" htmlFor="connections-public-url">ChatGPT용 공개 MCP URL</label>
+          {exposed && !namedHost && <HelpTooltip topic="공개 MCP URL">재시작하면 공개 주소가 바뀔 수 있습니다.</HelpTooltip>}
+        </div>
         <div className="connections-copy">
           <input id="connections-public-url" readOnly value={publicValue}
             placeholder={running ? "공개 터널이 실행 중이지 않습니다." : "MCP 시작 후 공개 주소가 표시됩니다."}/>
           <button type="button" aria-label="공개 MCP URL 복사" disabled={!exposed}
             onClick={onCopyPublic}><ClipboardCopy size={16}/></button>
         </div>
-        <div className="connections-statusline" role="status">
-          <span className={"connections-dot " + (publicState === "online" ? "online" : "")}/>
-          {exposed ? publicChecking ? "자동 HTTPS 확인 중" :
-            publicState === "online" ? "공개 HTTPS 정상 · OAuth 연결 여부는 별도" :
-            publicState === "offline" ? "공개 HTTPS 접속 실패" : "공개 상태 확인 중 또는 검증 불가" :
-            "공개 연결 없음 · 상태 확인은 터널 실행 중 자동 수행"}
-        </div>
-        <p className="connections-subnote">외부 HTTPS는 약 30초마다 자동 확인합니다. Quick Tunnel 주소는 다시 시작하면 달라질 수 있습니다.</p>
+        {exposed && !publicChecking && publicState === "offline" && publicHealth?.details &&
+          <p className="connections-caution" role="status">{publicHealth.details} {autoRefresh ? "잠시 후 자동으로 다시 확인합니다." : "새로고침으로 다시 확인할 수 있습니다."}</p>}
       </section>
 
       <section className="connections-card connections-security" aria-labelledby="connections-token-heading">
         <div className="connections-card-heading">
-          <div><LockKeyhole size={19}/><h2 id="connections-token-heading">Owner Token·인증</h2></div>
-          <span className="connections-pill">{ready ? "설정됨" : "초기화 필요"}</span>
+          <div><LockKeyhole size={19}/><h2 id="connections-token-heading">인증</h2></div>
+          <span className="connections-pill">{ready ? "토큰 설정됨" : "토큰 설정 필요"}</span>
         </div>
-        <p>Owner Token은 인증 승인에 사용하는 민감한 값입니다. CLI에는 해시만 보관되며,
-          별도 암호화 보관을 한 토큰만 나중에 복사할 수 있습니다.</p>
         {ownerTokenPending && <div className="connections-token-once">
           <strong>새 Owner Token이 발급됐습니다.</strong>
-          <p>원문은 화면에 표시하지 않습니다. ‘Owner Token 복사’로 안전하게 보관하세요.</p>
+          <p>지금 토큰을 복사해 보관하세요.</p>
           {!tokenCopyAvailable && <button type="button" className="connections-button primary"
             disabled={runtimeBusy} onClick={onCopyToken}>
             <ClipboardCopy size={16}/> 일회성 토큰 복사 후 지우기
           </button>}
         </div>}
         <div className="connections-actions connections-token-actions" aria-label="Owner Token 관리">
-          <button type="button" className="connections-button primary"
+          {ready && tokenCopyAvailable && <button type="button" className="connections-button primary"
             disabled={!ready || runtimeBusy || tokenBusy || !tokenCopyAvailable}
             onClick={() => { void onCopyStoredToken().then(() =>
               onNotify("Owner Token을 클립보드에 복사했습니다. 민감정보가 남지 않도록 사용 후 클립보드를 정리하세요.")
             ).catch((error: unknown) => onNotify(typeof error === "string" ? error :
               error instanceof Error ? error.message : "Owner Token 복사에 실패했습니다.", "error")); }}>
-            <ClipboardCopy size={16}/> Owner Token 복사
-          </button>
-          <button type="button" className="connections-button secondary"
+            <ClipboardCopy size={16}/> 토큰 복사
+          </button>}
+          {!ready && <button type="button" className="connections-button secondary"
             disabled={!available || ready || runtimeBusy || tokenBusy}
             onClick={() => onManagedAction("prepare")}>
             <KeyRound size={16}/> 토큰 초기 설정
-          </button>
-          <button type="button" className="connections-button secondary"
+          </button>}
+          {ready && !ownerTokenPending && <button type="button" className="connections-button secondary"
             disabled={!ready || runtimeBusy || running || ownerTokenPending || tokenBusy}
             onClick={() => onManagedAction("rotate-token")}>
             <KeyRound size={16}/> 토큰 재발급
-          </button>
+          </button>}
         </div>
         {ready && !tokenCopyAvailable && !ownerTokenPending && <div className="connections-token-restore">
-          <p>기존 토큰은 해시에서 복구할 수 없습니다. 이전에 보관한 현재 Tauri 토큰이 있다면
-            아래에서 한 번 검증·암호화 등록하면 이후부터 복사할 수 있습니다.
-            재발급은 기존 OAuth 승인에 영향을 줍니다.</p>
+          <p>보관한 토큰을 등록하거나 재발급하세요.</p>
           <button type="button" className="connections-button secondary"
             disabled={runtimeBusy || tokenBusy}
             onClick={() => { setTokenImportOpen(v => !v); setKnownToken(""); setTokenError(""); }}>
@@ -252,44 +330,97 @@ export function ConnectionsSecurityScreen({
             {tokenError && <p className="connections-inline-error" role="alert">{tokenError}</p>}
           </form>}
         </div>}
-        <div className="connections-guidance">
-          <button type="button" className="connections-guidance-toggle"
-            aria-controls="connections-security-details" aria-expanded={securityExpanded}
-            onClick={() => setSecurityExpanded(value => !value)}>
-            <span><ShieldCheck size={16}/><strong>Owner Token 보안 안내</strong></span>
-            <span className="connections-guidance-action">{securityExpanded ? "접기" : "자세히 보기"}
-              <ChevronDown size={16} className={securityExpanded ? "is-expanded" : ""}/></span>
-          </button>
-          {!securityExpanded && <p className="connections-guidance-summary">
-            재발급 시 기존 OAuth 승인이 무효화되며 ChatGPT 재연결이 필요합니다.
-          </p>}
-          {securityExpanded && <div id="connections-security-details" className="connections-guidance-details">
-            <p>토큰 재발급은 <strong>기존 Tauri 전용 OAuth 승인</strong>을 무효화합니다.
-              변경 전 MCP를 중지하고, 재발급 후 ChatGPT에서 다시 연결해야 합니다.</p>
-            <p>복사 기능은 현재 Windows 사용자 계정에 묶인 DPAPI 암호화 보관소만 사용합니다.</p>
-            <p>토큰을 클립보드에 복사하면 다른 앱에서 붙여넣을 수 있으므로 사용 후 클립보드를 정리하세요.</p>
-          </div>}
-        </div>
-        <p className="connections-subnote">‘인증 준비됨’은 토큰 설정 상태만 의미하며 ChatGPT OAuth 승인 완료를 뜻하지 않습니다.</p>
       </section>
 
-      <section className="connections-card connections-guide" aria-labelledby="connections-chatgpt-heading">
-        <div className="connections-card-heading">
-          <div><CheckCircle2 size={19}/><h2 id="connections-chatgpt-heading">ChatGPT 연결 절차</h2></div>
-        </div>
+
+      <details className="connections-card connections-guide">
+        <summary><CheckCircle2 size={19}/> ChatGPT 연결 방법 <ChevronDown size={16}/></summary>
         <ol className="connections-steps">
           <li><strong>전용 MCP 준비</strong><span>Owner Token을 설정하고 안전하게 보관합니다.</span></li>
-          <li><strong>외부 공개 설정</strong><span>MCP를 중지한 상태에서 Quick Tunnel 공개를 켜고 시작합니다.</span></li>
+          <li><strong>외부 공개 설정</strong><span>MCP를 중지한 상태에서 외부 공개를 켜고 시작합니다.</span></li>
           <li><strong>공개 URL 등록</strong><span>위 공개 MCP URL을 복사해 ChatGPT의 연결 설정에 등록합니다.</span></li>
-          <li><strong>OAuth 승인 및 확인</strong><span>인증 승인 후 ChatGPT에서 <code>workspace_list_projects</code> 같은 읽기 도구 호출을 확인합니다.</span></li>
+          <li><strong>OAuth 연결 승인</strong><span>인증 승인 후 ChatGPT에서 <code>workspace_list_projects</code> 같은 읽기 도구 호출을 확인합니다.</span></li>
         </ol>
         <div className="connections-actions">
           <button type="button" className="connections-button secondary" onClick={onDiagnostics}>
             <Activity size={16}/> 진단·로그 <ArrowRight size={15}/>
           </button>
         </div>
-        <p className="connections-subnote">HTTPS Health 확인만으로 OAuth 또는 실제 ChatGPT 도구 호출 성공을 보증하지 않습니다. Named Tunnel은 아직 이 전용 화면에서 설정할 수 없습니다.</p>
-      </section>
+      </details>
     </div>
+    <dialog ref={reloadDialog} className="connections-dialog connections-port-dialog"
+      aria-labelledby="connections-reload-title" aria-describedby="connections-reload-description"
+      onCancel={event => { if (reloadBusy) event.preventDefault(); }}>
+      <h2 id="connections-reload-title">서버 설정 다시 읽기</h2>
+      <p id="connections-reload-description" className="connections-dialog-intro">
+        프로젝트와 Python·Docker 설정을 다시 읽습니다. 실행 중인 작업과 연결은 계속 유지됩니다.
+      </p>
+      {reloadError && <p className="connections-inline-error" role="alert">{reloadError}</p>}
+      <div className="connections-dialog-actions">
+        <button type="button" className="connections-button secondary" autoFocus disabled={reloadBusy}
+          onClick={() => reloadDialog.current?.close()}>취소</button>
+        <button type="button" className="connections-button primary" disabled={!running || runtimeBusy}
+          onClick={() => { void reloadServerSettings(); }}>{reloadBusy ? "다시 읽는 중…" : "다시 읽기"}</button>
+      </div>
+    </dialog>
+    <dialog ref={domainDialog} className="connections-dialog connections-port-dialog"
+      aria-labelledby="connections-domain-title" onCancel={event => {
+        event.preventDefault();
+        if (!domainBusy) closeDomain();
+      }}>
+      <h2 id="connections-domain-title">공개 주소 설정</h2>
+      <form onSubmit={event => { void saveDomain(event); }}>
+        <fieldset className="connections-domain-mode" disabled={domainBusy}>
+          <legend>주소 유형</legend>
+          <div>
+            {(["quick", "named"] as const).map(mode => <label key={mode}>
+              <input type="radio" name="connections-domain-mode" value={mode} checked={domainMode === mode}
+                onChange={() => {
+                  setDomainMode(mode);
+                  setDomainToken("");
+                }}/>
+              <span>{mode === "quick" ? "임시 주소" : "고정 도메인"}</span>
+            </label>)}
+          </div>
+        </fieldset>
+        {domainMode === "named" && <>
+          <label htmlFor="connections-domain-host">Cloudflare 호스트 이름</label>
+          <input id="connections-domain-host" placeholder="mcp.example.com" autoComplete="off" spellCheck={false}
+            value={domainDraft} maxLength={253} required disabled={domainBusy} onChange={event => setDomainDraft(event.target.value)}/>
+          <label htmlFor="connections-domain-token">터널 토큰</label>
+          <input id="connections-domain-token" type="password" autoComplete="new-password" spellCheck={false}
+            value={domainToken} maxLength={4096} required disabled={domainBusy} onChange={event => setDomainToken(event.target.value)}/>
+          <p className="connections-dialog-intro">Cloudflare의 터널 서비스 주소를 <code>http://127.0.0.1:{port}</code>로 설정하세요.</p>
+        </>}
+        {domainError && <p className="connections-dialog-error" role="alert">{domainError}</p>}
+        <div className="connections-dialog-actions">
+          <button type="button" className="connections-button secondary" disabled={domainBusy} onClick={closeDomain}>취소</button>
+          <button type="submit" className="connections-button primary" disabled={domainBusy || running || runtimeBusy}>
+            {domainBusy ? "저장 중…" : "저장"}
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <dialog ref={portDialog} className="connections-dialog connections-port-dialog"
+      aria-labelledby="connections-port-title" onCancel={event => { if (portBusy) event.preventDefault(); }}>
+      <h2 id="connections-port-title">MCP 포트 변경</h2>
+      <form onSubmit={event => { void applyPort(event); }}>
+        <label htmlFor="connections-port">MCP 수신 포트</label>
+        <input id="connections-port" type="number" inputMode="numeric" min="1" max="65535"
+          autoFocus required value={portDraft} disabled={portBusy} onChange={event => {
+            setPortDraft(event.target.value);
+            setPortError("");
+          }}/>
+        <p className="connections-dialog-intro">저장한 포트는 다음 시작부터 적용됩니다.{running && " 바로 적용하려면 서버를 재시작하세요."}</p>
+        {portError && <p className="connections-dialog-error" role="alert">{portError}</p>}
+        <div className="connections-dialog-actions">
+          <button type="button" className="connections-button secondary" disabled={portBusy}
+            onClick={() => portDialog.current?.close()}>취소</button>
+          <button type="submit" className="connections-button primary" disabled={portBusy || runtimeBusy || Number(portDraft) === configuredPort}>
+            {portBusy ? "저장 중…" : "포트 저장"}
+          </button>
+        </div>
+      </form>
+    </dialog>
   </div>;
 }

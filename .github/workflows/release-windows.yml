@@ -2,10 +2,16 @@ name: Release Windows Installer
 
 on:
   push:
+    branches:
+      - 'codex/windows-installer-check'
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
+      verify_only:
+        description: 'Build and test without publishing a release'
+        type: boolean
+        default: true
       tag:
         description: 'Release tag to build and publish (e.g. v1.2.3). Defaults to the pushed tag.'
         required: false
@@ -18,48 +24,112 @@ jobs:
   build-windows-installer:
     runs-on: windows-latest
     steps:
+      - name: Resolve release tag
+        id: release_tag
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && !inputs.verify_only)
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Expected a version tag such as v0.4.0."
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
+
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.release_tag.outputs.tag != '' && format('refs/tags/{0}', steps.release_tag.outputs.tag) || github.sha }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            desktop/package-lock.json
 
       - name: Install dependencies
-        run: npm ci
-
-      - name: Resolve release tag
-        id: release_tag
-        shell: pwsh
         run: |
-          $tag = "${{ github.event.inputs.tag }}"
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            $tag = "${{ github.ref_name }}"
-          }
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            throw "No tag resolved: provide the 'tag' input for workflow_dispatch or push a 'v*' tag."
-          }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix desktop ci
 
-      # Current build-windows-installer.ps1 / build-windows-app.ps1 produce an
-      # unsigned installer; signing TBD. windows-latest ships csc.exe (.NET
-      # Framework), node, and powershell/pwsh out of the box, so no extra
-      # toolchain setup is required here.
-      - name: Build Windows installer (unsigned installer; signing TBD)
+      - name: Build Tauri Windows installer
+        id: build
         shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.release_tag.outputs.version }}
         run: |
           $version = node -p "require('./package.json').version"
-          $outputExe = "build/windows/chatgpt2codex-$version-windows-setup.exe"
-          Write-Host "Building $outputExe"
-          pwsh -File scripts/build-windows-installer.ps1 -OutputExe $outputExe
+          if ($env:RELEASE_VERSION -and $env:RELEASE_VERSION -cne $version) {
+            throw "The release tag must match the CLI package version."
+          }
+          pwsh -NoProfile -File scripts/build-tauri-windows-installer.ps1 -Version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $source = "desktop/src-tauri/target/release/bundle/nsis/ChatGPT To Codex Desktop_${version}_x64-setup.exe"
+          $filename = "chatgpt2codex-$version-windows-x64-setup.exe"
+          $outputExe = "build/windows/$filename"
+          Copy-Item -LiteralPath $source -Destination $outputExe -ErrorAction Stop
+          $hash = (Get-FileHash -LiteralPath $outputExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $filename" | Set-Content -LiteralPath "$outputExe.sha256" -Encoding ascii
+          "installer=$outputExe" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Verify fresh install and reinstall
+        shell: pwsh
+        env:
+          INSTALLER: ${{ steps.build.outputs.installer }}
+          RELEASE_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          $exe = (Resolve-Path -LiteralPath $env:INSTALLER).Path
+          $cliRoot = Join-Path $env:LOCALAPPDATA "Programs/ChatGPT To Codex"
+          $gui = Join-Path $env:LOCALAPPDATA "ChatGPT To Codex Desktop/chatgpt2codex-desktop.exe"
+          $shimDir = Join-Path $env:LOCALAPPDATA "C2C-CLI-Shims"
+          if ((Test-Path -LiteralPath $cliRoot) -or (Test-Path -LiteralPath $gui)) {
+            throw "The installation check requires a clean Windows runner."
+          }
+          $fresh = Start-Process -FilePath $exe -ArgumentList '/S' -Wait -PassThru
+          if ($fresh.ExitCode -ne 0 -or !(Test-Path -LiteralPath $gui -PathType Leaf)) {
+            throw "Fresh GUI installation failed."
+          }
+          $shim = Join-Path $shimDir "c2c.cmd"
+          $protocol = & $shim desktop-bridge | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $protocol.protocol -ne 1 -or $protocol.version -cne $env:RELEASE_VERSION) {
+            throw "The installed c2c command failed its compatibility check."
+          }
+          $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+          if (($userPath -split ";") -inotcontains $shimDir) {
+            throw "The c2c command directory was not registered in the user PATH."
+          }
+          $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+          $env:Path = [Environment]::ExpandEnvironmentVariables("$machinePath;$userPath")
+          $command = Get-Command c2c -CommandType Application -ErrorAction Stop
+          if ($command.Source -ine $shim) { throw "A fresh terminal would resolve a different c2c command." }
+          cmd.exe /d /c "c2c status"
+          if ($LASTEXITCODE -ne 0) { throw "The c2c command failed from a fresh terminal PATH." }
+          $entrypoint = Join-Path $cliRoot "dist/cli.js"
+          $hash = (Get-FileHash -LiteralPath $entrypoint).Hash
+          $timestamp = (Get-Item -LiteralPath $entrypoint).LastWriteTimeUtc
+          $reinstall = Start-Process -FilePath $exe -ArgumentList '/S' -Wait -PassThru
+          if ($reinstall.ExitCode -ne 0 -or (Get-FileHash -LiteralPath $entrypoint).Hash -ne $hash -or
+              (Get-Item -LiteralPath $entrypoint).LastWriteTimeUtc -ne $timestamp -or
+              [Environment]::GetEnvironmentVariable("Path", "User") -cne $userPath) {
+            throw "Reinstall failed or changed the existing CLI or PATH."
+          }
 
       - name: Upload installer to GitHub Release
+        if: steps.release_tag.outputs.tag != ''
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_tag.outputs.tag }}
-          files: build/windows/*.exe
+          prerelease: ${{ contains(steps.release_tag.outputs.version, '-') }}
+          files: |
+            ${{ steps.build.outputs.installer }}
+            ${{ steps.build.outputs.installer }}.sha256
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

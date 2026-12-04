@@ -9,10 +9,13 @@ const smoke = read("scripts/test-windows-cli-lifecycle-isolated.ps1");
 const workflow = read(".github/workflows/tauri-desktop-smoke.yml");
 
 describe("CLI lifecycle latency and tray quit feedback", () => {
-  it("restores UI and announces long-running tray exit immediately", () => {
+  it("announces tray exit without opening the window and restores it on failure", () => {
     expect(tray).toContain("TRAY_QUIT_PENDING.compare_exchange(");
     expect(tray).toContain('quit_for_event.set_text("종료 중...")');
-    expect(tray).toContain("restore_main(app);");
+    const quit = tray.slice(tray.indexOf("MENU_QUIT =>"));
+    const beforeStop = quit.slice(0, quit.indexOf("close_preview_with_owned_mcp"));
+    expect(beforeStop).not.toContain("restore_main");
+    expect(quit).toContain("restore_main(&handle);");
     expect(tray).toContain('app.emit("c2c:tray-exit-started", ())');
     expect(tray).toContain("close_preview_with_owned_mcp(handle.clone())");
     expect(tray).toContain('handle.emit("c2c:tray-exit-error", error)');

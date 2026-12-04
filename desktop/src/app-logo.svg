@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 84 84">
+  <rect x="1" y="1" width="82" height="82" rx="18" fill="#242424"/>
+  <defs>
+    <path id="letter-c" d="M30 7 A7 7 0 0 0 23 0 H7 A7 7 0 0 0 0 7 V23 A7 7 0 0 0 7 30 H23 A7 7 0 0 0 30 23"/>
+  </defs>
+  <g fill="none" stroke="#f5f5f5" stroke-width="5.4" stroke-linecap="round">
+    <path d="M37 47 47 37"/>
+    <use href="#letter-c" x="10" y="44"/>
+    <use href="#letter-c" x="44" y="10"/>
+  </g>
+</svg>

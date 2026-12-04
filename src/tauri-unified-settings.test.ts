@@ -10,24 +10,29 @@ describe("Tauri Settings screen isolation and user intent", () => {
     expect(app).toContain('screen === "settings" && <SettingsScreen');
     expect(app).not.toContain("<LegacySettingsControls");
     expect(screen).toContain("Windows 자동 시작");
-    expect(screen).toContain("서버 포트 설정");
+    expect(screen).toContain("상태 확인");
     expect(screen).toContain("창 및 종료");
     expect(css).toContain("grid-template-columns:repeat(2,minmax(0,1fr))");
-    expect(css).toContain("grid-template-columns:1fr");
+    expect(css).toMatch(/@container settings[^\n]+\.settings-grid\{grid-template-columns:minmax\(0,1fr\)/);
   });
 
-  it("applies the actual owned MCP port, restarting the server when necessary", () => {
+  it("saves the port for the next startup while keeping the live endpoint", () => {
     const native = readFileSync("desktop/src-tauri/src/managed_cli.rs", "utf8");
     const runtime = readFileSync("desktop/src/runtime.ts", "utf8");
-    expect(screen).toContain("MCP 수신 포트");
-    expect(screen).toContain("포트 적용");
+    const connections = readFileSync("desktop/src/ConnectionsSecurityScreen.tsx", "utf8");
+    expect(connections).toContain("MCP 수신 포트");
+    expect(connections).toContain("포트 저장");
+    expect(connections).toContain("현재 포트 {port} · 다음 시작 포트 {configuredPort}");
+    expect(screen).not.toContain("MCP 수신 포트");
     expect(app).toContain("await setOwnedPort(next)");
     expect(app).not.toContain('localStorage.setItem("c2c.desktop.health-port"');
     expect(runtime).toContain('invoke<ManagedResult>("set_owned_port", { port })');
     expect(native).toContain("const DEFAULT_PORT: u16 = 7979;");
     expect(native).toContain("fn configure_owned_port(next: u16)");
-    expect(native).toContain("start_owned_at_port(&root, next, public_start)");
-    expect(native).toContain("persist_port(&root, previous_setting)");
+    const save = native.slice(native.indexOf("fn configure_owned_port(next: u16)"), native.indexOf("pub async fn set_owned_port"));
+    expect(save).toContain("persist_port(&root, next)");
+    expect(save).not.toContain("start_owned_at_port");
+    expect(save).not.toContain('["stop"');
     expect(screen).not.toContain("setPreviewAutostart(");
   });
 
@@ -41,7 +46,10 @@ describe("Tauri Settings screen isolation and user intent", () => {
     expect(app).not.toContain("closePreviewWindow");
     expect(tray).toContain('MENU_SHOW, "창 열기"');
     expect(tray).toContain("MENU_SHOW => restore_main(app)");
-    expect(tray).toContain('MENU_QUIT, "종료"');
+    expect(tray).toContain('QUIT_LABEL: &str = "서버와 앱 종료"');
+    const mcpMenu = tray.slice(tray.indexOf("MENU_TOGGLE | MENU_RESTART =>"), tray.indexOf("MENU_QUIT =>"));
+    expect(mcpMenu).toContain('app.emit("c2c:tray-mcp-action", action)');
+    expect(mcpMenu).not.toContain("restore_main");
     expect(tray).toContain("close_preview_with_owned_mcp(handle.clone())");
     expect(tray).not.toContain("WindowEvent::Resized(");
     expect(tray).toContain("WindowEvent::CloseRequested { api, .. }");
@@ -54,9 +62,9 @@ describe("Tauri Settings screen isolation and user intent", () => {
     expect(screen).not.toContain("settings-bottom-note");
     expect(screen).not.toContain("조회 결과:");
     expect(screen).not.toContain("APP PREFERENCES");
-    expect(screen).toContain("휴대용 ZIP에서는 변경할 수 없습니다.");
+    expect(screen).toContain("설치형 앱에서만 변경할 수 있습니다.");
     expect(app).not.toContain("setSettingsNotice");
-    expect(app).toContain('notify(`MCP 서버 포트 변경 완료 · ${result.port}`)');
+    expect(app).toContain("포트 저장 완료");
   });
 
   it("does not expose obsolete WinForms migration, backups, or cutover test controls", () => {

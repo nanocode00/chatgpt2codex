@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
-import { CheckCircle2, ClipboardCopy, Clock3, Play, RefreshCcw, TerminalSquare, XCircle } from "lucide-react";
+import { ClipboardCopy, Play, RefreshCcw, TerminalSquare, XCircle } from "lucide-react";
 import {
   checkOwnedCliConsole, isNativeApp, runOwnedCliConsole,
   type CliConsoleCheck, type OwnedCliParityResponse
@@ -15,8 +15,7 @@ const EXAMPLES = [
   { label: "터널 로그", command: "c2c logs --component tunnel" },
   { label: "프로젝트 목록", command: "c2c repository list" },
   { label: "프로필 목록", command: "c2c profile list" },
-  { label: "설정 조회", command: "c2c config show" },
-  { label: "사용법", command: "c2c help" }
+  { label: "설정 조회", command: "c2c config show" }
 ];
 
 interface HistoryEntry {
@@ -54,24 +53,26 @@ export const CliConsole = forwardRef<ScreenRefreshHandle, {
   onBusyChange?: (waiting: boolean) => void;
   onNotify?: (message: string, tone?: "info" | "error") => void;
   onRuntimeChanged?: () => void;
-}>(function CliConsole({ onNotify, onRuntimeChanged, onBusyChange }, ref) {
+  onPickRepository: () => Promise<void>;
+  onPickConfigImport: () => Promise<void>;
+}>(function CliConsole({ onNotify, onRuntimeChanged, onBusyChange, onPickRepository, onPickConfigImport }, ref) {
   const native = isNativeApp();
   const [input, setInput] = useState(sessionDraft);
-  const [validation, setValidation] = useState<CliConsoleCheck | null>(null);
   const [validationError, setValidationError] = useState("");
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [pending, setPending] = useState<PendingCommand | null>(null);
+  const secretInput = useRef<HTMLInputElement>(null);
+  const [secretReady, setSecretReady] = useState(false);
   useScreenBusy(onBusyChange, busy || checking);
+  const transcriptRef = useRef<HTMLDivElement>(null);
   const [history, setHistory] = useState<HistoryEntry[]>(() => sessionHistory);
-  const [selectedId, setSelectedId] = useState<number | null>(() => sessionHistory[0]?.id ?? null);
   const inputRef = useRef<HTMLInputElement>(null);
   const historyCursor = useRef(-1);
   const historyDraft = useRef(sessionDraft);
   const runningSince = useRef(0);
   const activeExecution = useRef<Promise<void> | null>(null);
-  const selected = history.find(item => item.id === selectedId) ?? history[0] ?? null;
   const updateInput = (command: string, browsingHistory = false) => {
     if (!browsingHistory) {
       historyCursor.current = -1;
@@ -103,7 +104,6 @@ export const CliConsole = forwardRef<ScreenRefreshHandle, {
 
   useEffect(() => {
     const current = input.trim();
-    setValidation(null);
     setValidationError("");
     if (!current || !native) {
       setChecking(false);
@@ -112,13 +112,11 @@ export const CliConsole = forwardRef<ScreenRefreshHandle, {
     let active = true;
     setChecking(true);
     const timer = window.setTimeout(() => {
-      void checkOwnedCliConsole(current).then(next => {
+      void checkOwnedCliConsole(current).then(() => {
         if (!active) return;
-        setValidation(next);
         setValidationError("");
       }).catch(error => {
         if (!active) return;
-        setValidation(null);
         setValidationError(errorText(error));
       }).finally(() => { if (active) setChecking(false); });
     }, 240);
@@ -139,42 +137,38 @@ export const CliConsole = forwardRef<ScreenRefreshHandle, {
     }
   } }));
 
-  async function checkNow() {
-    if (!native || busy || !input.trim()) return;
-    setChecking(true);
-    try {
-      const next = await checkOwnedCliConsole(input.trim());
-      setValidation(next);
-      setValidationError("");
-    } catch (error) {
-      setValidation(null);
-      setValidationError(errorText(error));
-    } finally {
-      setChecking(false);
-    }
-  }
-
   async function execute() {
     if (!native || busy || pending || !input.trim()) return;
     const command = input.trim();
     let checked: CliConsoleCheck;
     try {
       checked = await checkOwnedCliConsole(command);
-      setValidation(checked);
       setValidationError("");
     } catch (error) {
-      setValidation(null);
       setValidationError(errorText(error));
       return;
     }
+    if (checked.operation === "repository-add-picker") {
+      await onPickRepository();
+      return;
+    }
+    if (checked.operation === "config-import-picker") {
+      setBusy(true);
+      runningSince.current = performance.now();
+      setElapsedMs(0);
+      try { await onPickConfigImport(); }
+      finally { setBusy(false); }
+      return;
+    }
     if (checked.mutating) {
+      setSecretReady(false);
       setPending({ command, checked });
       return;
     }
     await runChecked(command, checked);
   }
 
-  async function runChecked(command: string, checked: CliConsoleCheck) {
+  async function runChecked(command: string, checked: CliConsoleCheck, secret?: string) {
     if (activeExecution.current) return activeExecution.current;
     const request = (async () => {
       setBusy(true);
@@ -184,7 +178,7 @@ export const CliConsole = forwardRef<ScreenRefreshHandle, {
       let result: OwnedCliParityResponse | null = null;
       let error: string | null = null;
       try {
-        result = await runOwnedCliConsole(command, checked.mutating);
+        result = await runOwnedCliConsole(command, checked.mutating, secret);
         if (!checked.mutating) lastReadOnlyCommand = command;
         if (checked.mutating) onRuntimeChanged?.();
       } catch (reason) {
@@ -201,7 +195,6 @@ export const CliConsole = forwardRef<ScreenRefreshHandle, {
           sessionHistory = next;
           return next;
         });
-        setSelectedId(id);
         setBusy(false);
       }
     })();
@@ -232,23 +225,43 @@ export const CliConsole = forwardRef<ScreenRefreshHandle, {
     inputRef.current?.focus();
   }
 
-  async function copyOutput() {
-    if (!selected) return;
+  async function copyOutput(entry: HistoryEntry) {
     try {
-      await navigator.clipboard.writeText(outputText(selected));
+      await navigator.clipboard.writeText(outputText(entry));
       onNotify?.("실행 결과를 복사했습니다.");
     } catch {
       onNotify?.("결과 복사에 실패했습니다.", "error");
     }
   }
 
+  useEffect(() => {
+    const transcript = transcriptRef.current;
+    if (transcript) transcript.scrollTop = transcript.scrollHeight;
+  }, [history, busy]);
+
   return <div className="cli-console">
-    <section className="panel cli-console-editor">
-      <div className="cli-console-title"><TerminalSquare size={18}/><h2>명령 실행</h2></div>
-      <label htmlFor="cli-command-input">CLI 명령</label>
-      <div className="cli-console-input-row">
-        <span aria-hidden="true">$</span>
-        <input id="cli-command-input" ref={inputRef} value={input} maxLength={512}
+    <section className="panel cli-terminal" aria-labelledby="cli-terminal-title">
+      <header className="cli-terminal-heading">
+        <TerminalSquare size={17}/><h2 id="cli-terminal-title">C2C 콘솔</h2>
+      </header>
+      <div className="cli-terminal-transcript" ref={transcriptRef} role="log" aria-label="CLI 실행 기록" tabIndex={0}>
+        {history.length === 0 && <p className="cli-terminal-hint">지원 명령은 <code>c2c help</code>로 확인하세요.</p>}
+        {[...history].reverse().map(entry => <article key={entry.id} className="cli-terminal-entry">
+          <div className="cli-terminal-entry-head">
+            <code><span aria-hidden="true">&gt; </span>{entry.input}</code>
+            <span className={entry.error ? "cli-console-invalid" : "cli-console-valid"}>
+              {entry.error ? "실패" : "완료"} · {entry.elapsedMs.toLocaleString()}ms
+            </span>
+            <button type="button" className="cli-terminal-copy" aria-label="실행 결과 복사"
+              onClick={() => { void copyOutput(entry); }}><ClipboardCopy size={14}/></button>
+          </div>
+          <pre aria-label="CLI 출력">{outputText(entry)}</pre>
+        </article>)}
+        {busy && <p className="cli-console-running"><RefreshCcw size={14}/> 실행 중 · {(elapsedMs / 1000).toFixed(1)}초</p>}
+      </div>
+      <div className="cli-terminal-command">
+        <span aria-hidden="true">&gt;</span>
+        <input id="cli-command-input" aria-label="CLI 명령" ref={inputRef} value={input} maxLength={12000}
           autoComplete="off" spellCheck={false} placeholder="c2c status"
           disabled={busy || pending !== null}
           onChange={event => updateInput(event.target.value)}
@@ -259,91 +272,49 @@ export const CliConsole = forwardRef<ScreenRefreshHandle, {
               event.preventDefault(); navigateHistory(event.key === "ArrowUp" ? "up" : "down");
             }
           }}/>
+        <button type="button" className="secondary-btn primary cli-console-run"
+          disabled={!native || busy || pending !== null || !input.trim()} onClick={() => { void execute(); }}>
+          <Play size={14}/> 실행
+        </button>
       </div>
-      <div className="cli-console-status" aria-live="polite">
-        {!native ? <span className="cli-console-invalid"><XCircle size={14}/> Windows 앱에서만 실행할 수 있습니다.</span> :
-        busy ? <span className="cli-console-running"><RefreshCcw size={14}/> CLI 실행 중 · {(elapsedMs / 1000).toFixed(1)}초</span> :
-        !input.trim() ? <span>명령을 입력하세요.</span> :
-        checking && !validation && !validationError ? <span><RefreshCcw size={14}/> 문법 검사 중…</span> :
-        validation ? <span className="cli-console-valid"><CheckCircle2 size={14}/> 문법 확인 · {validation.note}</span> :
-        validationError ? <span className="cli-console-invalid"><XCircle size={14}/> {validationError}</span> : <span>명령을 검사하고 있습니다.</span>}
-      </div>
-      {validation && validation.command !== input.trim() && <p className="cli-console-normalized">
-        실제 실행: <code>{validation.command}</code>
+      {(!native || validationError) && <p className="cli-terminal-error cli-console-invalid" role="status">
+        <XCircle size={14}/>{!native ? "Windows 앱에서만 실행할 수 있습니다." : validationError}
       </p>}
-      <div className="cli-console-buttons">
-        <button type="button" className="secondary-btn" disabled={!native || busy || pending !== null || checking || !input.trim()} onClick={() => { void checkNow(); }}>
-          문법 검사
-        </button>
-        <button type="button" className="secondary-btn cli-console-run" disabled={!native || busy || pending !== null || !input.trim()} onClick={() => { void execute(); }}>
-          <Play size={14}/> {busy ? "실행 중…" : "실행"}
-        </button>
-        <span>Enter 실행 · ↑/↓ 기록 탐색</span>
-      </div>
-      <div className="cli-console-examples">
-        <strong>빠른 입력</strong>
-        <div>{EXAMPLES.map(example => <button key={example.command} className="cli-console-example"
-          type="button" disabled={busy || pending !== null} title={example.command}
-          onClick={() => pickCommand(example.command)}>{example.label}</button>)}</div>
-      </div>
     </section>
-
-    <div className="cli-console-workspace">
-      <section className="panel cli-console-result">
-        <div className="cli-console-section-head"><h2>실행 결과</h2>
-          <button type="button" className="secondary-btn" disabled={!selected} onClick={() => { void copyOutput(); }}>
-            <ClipboardCopy size={13}/> 복사
-          </button>
-        </div>
-        {!selected ? <div className="cli-console-empty">명령을 실행하면 결과가 여기에 표시됩니다.</div> :
-          <>
-            <div className="cli-console-result-meta">
-              <code>{selected.input}</code>
-              <span className={selected.error ? "cli-console-failed" : "cli-console-succeeded"}>
-                {selected.error ? "실패" : "완료"}
-              </span>
-              <span>{selected.elapsedMs.toLocaleString()}ms</span>
-            </div>
-            <pre className="cli-console-output" aria-label="CLI 출력">{outputText(selected)}</pre>
-            {selected.result?.note && <p className="cli-console-note">{selected.result.note}</p>}
-          </>}
-      </section>
-
-      <section className="panel cli-console-history">
-        <div className="cli-console-section-head"><h2>실행 기록</h2>
-          <span>현재 세션 · 최대 25건</span>
-        </div>
-        {history.length === 0 ? <div className="cli-console-empty">아직 실행 기록이 없습니다.</div> :
-          <div className="cli-console-history-items">
-            {history.map(entry => <button type="button" key={entry.id}
-              className={"cli-console-history-item" + (selected?.id === entry.id ? " selected" : "")}
-              aria-current={selected?.id === entry.id ? "true" : undefined}
-              onClick={() => setSelectedId(entry.id)}>
-              {entry.error ? <XCircle size={14}/> : <CheckCircle2 size={14}/>}
-              <span title={entry.input}>{entry.input}</span>
-              <small><Clock3 size={12}/>{entry.at}</small>
-            </button>)}
-          </div>}
-      </section>
-    </div>
-    <p className="cli-console-footnote">
-      검증된 C2C 명령만 실행합니다. 셸 연결·파일 리다이렉션 및 고위험 명령은 지원하지 않습니다.
-      전체 지원 문법은 <code>c2c help</code>로 확인하세요.
-    </p>
+    <section className="panel cli-console-examples" aria-label="빠른 입력">
+      <strong>빠른 입력</strong>
+      <div>{EXAMPLES.map(example => <button key={example.command} className="cli-console-example"
+        type="button" disabled={busy || pending !== null} title={example.command}
+        onClick={() => pickCommand(example.command)}>{example.label}</button>)}</div>
+    </section>
     {pending && <div className="cli-console-confirm-backdrop">
       <div className="cli-console-confirm" role="dialog" aria-modal="true"
         aria-labelledby="cli-console-confirm-title" aria-describedby="cli-console-confirm-description">
         <h2 id="cli-console-confirm-title">CLI 명령 실행 확인</h2>
-        <p id="cli-console-confirm-description">이 명령은 서버 또는 저장된 상태를 변경할 수 있습니다.</p>
-        <code>{pending.checked.command}</code>
+        <p id="cli-console-confirm-description">{pending.checked.operation === "repository-remove"
+          ? "이 프로젝트의 등록을 해제합니다. 프로젝트 파일은 보존됩니다."
+          : pending.checked.operation === "lock-release"
+            ? "잠금을 강제로 해제하면 이 프로젝트에서 진행 중인 작업에 영향을 줄 수 있습니다."
+          : pending.checked.operation.startsWith("profile-remove-")
+            ? "아래 명령에 표시된 실행 환경 프로필을 제거합니다."
+            : "이 명령은 서버 또는 저장된 상태를 변경할 수 있습니다."}</p>
+        <code>{pending.command}</code>
+        {pending.checked.operation === "secret-set" && <label className="cli-console-secret">
+          비밀정보 값
+          <input ref={secretInput} type="password" autoComplete="off" maxLength={4096}
+            onChange={event => setSecretReady(Boolean(event.target.value.trim()))}/>
+        </label>}
         <div className="cli-console-confirm-actions">
           <button type="button" className="secondary-btn" autoFocus
             onClick={() => setPending(null)}>취소</button>
-          <button type="button" className="secondary-btn cli-console-run"
+          <button type="button" className="secondary-btn primary cli-console-run"
+            disabled={pending.checked.operation === "secret-set" && !secretReady}
             onClick={() => {
               const action = pending;
+              const secret = secretInput.current?.value;
+              if (secretInput.current) secretInput.current.value = "";
               setPending(null);
-              void runChecked(action.command, action.checked);
+              void runChecked(action.command, action.checked, secret);
             }}>실행 확인</button>
         </div>
       </div>

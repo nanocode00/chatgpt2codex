@@ -1,16 +1,54 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle, ArrowRight, CheckCircle2, ChevronRight, ClipboardCopy, FolderOpen,
-  FolderPlus, FolderSearch2, GitBranch, Info, LoaderCircle,
+  Plus, FolderSearch2, GitBranch, Info, LoaderCircle,
   Search, ShieldCheck, Trash2, X
 } from "lucide-react";
 import {
-  isNativeApp, runOwnedCliParity,
+  isNativeApp, registerOwnedDiscoveredRepository, runOwnedCliParity,
   type CatalogInspection, type PickedRepositoryFolder
 } from "./runtime";
 import { displayProjectPath, filterProjects, parseProjectDetails, type ProjectDetails } from "./project-details";
+import { parseLocks, type LockDiagnostic } from "./diagnostics-model";
 import { useScreenBusy } from "./use-screen-busy";
 import "./projects.css";
+
+function ProjectLocks({ projectRoot }: { projectRoot: string }) {
+  const [lock, setLock] = useState<LockDiagnostic | null>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function checkLocks() {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setLock(undefined);
+    try {
+      const { json } = await runOwnedCliParity({ operation: "lock-list" });
+      const locks = parseLocks(json);
+      if (!locks) throw new Error("잠금 목록의 응답 형식을 확인할 수 없습니다.");
+      const normalize = (path: string) => displayProjectPath(path).replaceAll("/", "\\").replace(/\\+$/, "").toLowerCase();
+      setLock(locks.find(entry => normalize(entry.projectRoot) === normalize(projectRoot)) ?? null);
+    } catch (cause) {
+      setError(String(cause instanceof Error ? cause.message : cause).slice(0, 340));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="projects-property projects-locks">
+    <button type="button" className="projects-button" disabled={busy} onClick={() => { void checkLocks(); }}>
+      {busy ? "잠금 조회 중…" : "프로젝트 잠금 조회"}
+    </button>
+    {error && <p role="alert">{error}</p>}
+    {lock === null && <p role="status">활성 잠금이 없습니다.</p>}
+    {lock && <div role="status">
+      <p>{lock.writer ? `쓰기 잠금 · ${lock.writer.owner}${lock.writer.pid ? ` (PID ${lock.writer.pid})` : ""}` : "쓰기 잠금 없음"}</p>
+      <p>읽기 잠금 {lock.readers.length}개
+        {lock.readers.length > 0 && " · " + lock.readers.map(reader => reader.owner).join(", ")}</p>
+    </div>}
+  </div>;
+}
 
 interface ProjectsScreenProps {
   onBusyChange?: (waiting: boolean) => void;
@@ -39,6 +77,7 @@ interface ProjectsScreenProps {
   onConfirmUnregister: () => void;
   onNotify: (message: string, tone?: "info" | "error") => void;
   onManageRuntime: () => void;
+  onRefreshCatalog: () => Promise<void>;
 }
 
 export function ProjectsScreen({
@@ -48,7 +87,7 @@ export function ProjectsScreen({
   unregisterTarget, unregisterTyped, unregisterBusy, unregisterError,
   onBrowse, onCancelBrowse, onFolderName, onFolderId, onRegister,
   onRequestUnregister, onCancelUnregister, onUnregisterTyped, onConfirmUnregister,
-  onNotify, onManageRuntime
+  onNotify, onManageRuntime, onRefreshCatalog
 }: ProjectsScreenProps) {
   const native = isNativeApp();
   const [search, setSearch] = useState("");
@@ -56,11 +95,16 @@ export function ProjectsScreen({
   const [details, setDetails] = useState<ProjectDetails | null>(null);
   const [detailsBusy, setDetailsBusy] = useState(false);
   const [detailsError, setDetailsError] = useState("");
+  const [discovered, setDiscovered] = useState<Array<{ projectId: string; name: string; root: string }> | null>(null);
+  const [discoveryBusy, setDiscoveryBusy] = useState(false);
+  const [discoveryError, setDiscoveryError] = useState("");
+  const discoveryDialog = useRef<HTMLDialogElement>(null);
+  const [defaultBusy, setDefaultBusy] = useState(false);
   const entries = catalog?.available ? catalog.projects : [];
   const filtered = useMemo(() => filterProjects(entries, search), [entries, search]);
   const selected = filtered.find(project => project.id === selectedId) ?? filtered[0] ?? null;
   const ready = native && catalog?.available === true;
-  const busy = ownedBusy || catalogBusy || folderBusy || unregisterBusy;
+  const busy = ownedBusy || catalogBusy || folderBusy || unregisterBusy || discoveryBusy || defaultBusy;
   useScreenBusy(onBusyChange, busy || detailsBusy);
   const canEdit = ready && !ownedRunning && !busy && unregisterTarget === null && !pickedFolder;
   const healthy = entries.filter(project => project.available).length;
@@ -103,6 +147,54 @@ export function ProjectsScreen({
     }
   }
 
+  async function discoverProjects() {
+    setDiscovered(null);
+    setDiscoveryError("");
+    discoveryDialog.current?.showModal();
+    setDiscoveryBusy(true);
+    try {
+      const { json } = await runOwnedCliParity({ operation: "repository-discover" });
+      const projects = (json as { projects?: unknown } | null)?.projects;
+      if (!Array.isArray(projects)) throw new Error("발견 목록을 읽지 못했습니다.");
+      setDiscovered(projects.filter(project => typeof project?.projectId === "string" &&
+        typeof project?.name === "string" && typeof project?.root === "string"));
+    } catch (error) {
+      setDiscoveryError(String(error));
+    } finally {
+      setDiscoveryBusy(false);
+    }
+  }
+
+  async function registerDiscovered(id: string) {
+    setDiscoveryError("");
+    setDiscoveryBusy(true);
+    try {
+      await registerOwnedDiscoveredRepository(id);
+      setSelectedId(id);
+      setDiscovered(previous => previous?.filter(project => project.projectId !== id) ?? null);
+      await onRefreshCatalog();
+      onNotify("프로젝트를 등록했습니다.");
+    } catch (error) {
+      setDiscoveryError(String(error));
+    } finally {
+      setDiscoveryBusy(false);
+    }
+  }
+
+  async function changeDefaultProject(id: string | null) {
+    setDefaultBusy(true);
+    try {
+      await runOwnedCliParity(id === null ? { operation: "repository-default-clear" } :
+        { operation: "repository-default-set", target: id });
+      await onRefreshCatalog();
+      onNotify(id === null ? "기본 프로젝트를 해제했습니다." : "다음 서버 시작에 사용할 기본 프로젝트를 저장했습니다.");
+    } catch (error) {
+      onNotify(String(error), "error");
+    } finally {
+      setDefaultBusy(false);
+    }
+  }
+
   return <div className="projects-root">
     <header className="projects-heading screen-heading">
       <div>
@@ -110,8 +202,11 @@ export function ProjectsScreen({
         <p>작업할 프로젝트의 등록과 경로를 관리합니다.</p>
       </div>
       <div className="projects-header-actions">
+        <button type="button" className="projects-button" onClick={() => { void discoverProjects(); }} disabled={!ready || busy}>
+          <FolderSearch2 size={16}/> 작업공간 검색
+        </button>
         <button type="button" className="projects-button primary" onClick={onBrowse} disabled={!canEdit}>
-          <FolderPlus size={16}/> 프로젝트 추가
+          <Plus size={16}/> 프로젝트 추가
         </button>
       </div>
     </header>
@@ -160,10 +255,30 @@ export function ProjectsScreen({
       </form>
     </section>}
 
+    <dialog ref={discoveryDialog} className="projects-discovery-dialog" aria-labelledby="projects-discovered-heading">
+      <div className="projects-panel-head">
+        <h2 id="projects-discovered-heading">작업공간 검색</h2>
+        <button type="button" className="projects-button" onClick={() => discoveryDialog.current?.close()}>닫기</button>
+      </div>
+      {discoveryError && <p className="projects-error" role="alert">{discoveryError}</p>}
+      {discoveryBusy && !discovered && <p className="projects-help" role="status">
+        <LoaderCircle size={14} className="projects-spinning"/> 작업공간을 검색하는 중입니다.
+      </p>}
+      {discovered && (discovered.length === 0 ? <p className="projects-help">작업공간에 미등록 프로젝트가 없습니다.</p> :
+        <div className="projects-entries" role="region" aria-label="발견된 프로젝트 목록" tabIndex={0}>
+          {discovered.map(project => <div className="projects-entry" key={project.root}>
+            <span className="projects-entry-text"><strong>{project.name}</strong><small>{displayProjectPath(project.root)}</small></span>
+            <button type="button" className="projects-button" disabled={!canEdit ||
+              entries.some(entry => entry.id === project.projectId) ||
+              discovered.some(other => other.projectId === project.projectId && other.root !== project.root)}
+              onClick={() => { void registerDiscovered(project.projectId); }}>등록</button>
+          </div>)}
+        </div>)}
+    </dialog>
     <div className="projects-layout">
       <section className="projects-list-panel" aria-labelledby="projects-list-heading">
         <div className="projects-panel-head">
-          <div><h2 id="projects-list-heading">프로젝트 목록</h2></div>
+          <div><h2 id="projects-list-heading">등록된 프로젝트</h2></div>
           <span className="projects-count">{filtered.length} / {entries.length}</span>
         </div>
         <div className="projects-search">
@@ -189,6 +304,7 @@ export function ProjectsScreen({
             <span className="projects-entry-icon"><FolderOpen size={18}/></span>
             <span className="projects-entry-text"><strong>{project.name}</strong>
               <small>{project.id}</small></span>
+            {catalog?.defaultProjectId === project.id && <span className="projects-status">기본 프로젝트</span>}
             <span className={"projects-status " + (project.available ? "ok" : "missing")}>
               {project.available ? "경로 확인됨" : "폴더 없음"}
             </span>
@@ -237,7 +353,13 @@ export function ProjectsScreen({
             <div><ShieldCheck size={16}/><span>에이전트 가이드</span><strong>{details.hasAgentsMd === null ? "정보 없음" : details.hasAgentsMd ? "확인됨" : "없음"}</strong></div>
             {details.packageHints.length > 0 && <div className="projects-hints"><span>인식된 실행 환경</span><p>{details.packageHints.join(" · ")}</p></div>}
           </div>}
+          {native && details?.id === selected.id && <ProjectLocks key={details.id + ":" + details.root} projectRoot={details.root}/>}
           <div className="projects-detail-bottom">
+            <button type="button" className="projects-button" disabled={!ready || busy ||
+              (!selected.available && catalog?.defaultProjectId !== selected.id)}
+              onClick={() => { void changeDefaultProject(catalog?.defaultProjectId === selected.id ? null : selected.id); }}>
+              {catalog?.defaultProjectId === selected.id ? "기본 프로젝트 해제" : "기본 프로젝트로 지정"}
+            </button>
             <button type="button" className="projects-button danger" disabled={!canEdit}
               onClick={() => onRequestUnregister(selected.id)}>
               <Trash2 size={15}/> 등록 해제

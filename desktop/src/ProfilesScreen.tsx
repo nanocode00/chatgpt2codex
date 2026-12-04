@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { HelpTooltip } from "./HelpTooltip";
+import { useEffect, useMemo, useState, useRef, type ReactNode } from "react";
 import {
   Activity, AlertCircle, Box, CheckCircle2, ChevronRight, CircleHelp, Code2,
   Layers, LoaderCircle, Plus, Search,
   Terminal, Trash2, X
 } from "lucide-react";
 import {
-  isNativeApp, runOwnedCliParity, type CatalogInspection,
+  isNativeApp, runOwnedCliParity, pickPythonExecutable, type CatalogInspection,
   type OwnedCliParityOperation
 } from "./runtime";
 import {
@@ -44,6 +45,25 @@ function failure(error: unknown): string {
   return message.slice(0, 420);
 }
 
+function ProfileModal({ children, titleId, busy, onClose, compact = false }: {
+  children: ReactNode; titleId: string; busy: boolean; onClose: () => void; compact?: boolean;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const previous = document.activeElement;
+    ref.current?.showModal();
+    return () => {
+      ref.current?.close();
+      if (previous instanceof HTMLElement) previous.focus();
+    };
+  }, []);
+  return <dialog ref={ref} className={"profiles-modal" + (compact ? " compact" : "")}
+    aria-labelledby={titleId} onCancel={event => {
+      event.preventDefault();
+      if (!busy) onClose();
+    }}>{children}</dialog>;
+}
+
 export function ProfilesScreen({
   onBusyChange,
   catalog, catalogBusy, catalogError, onRefresh, onNotify
@@ -60,6 +80,8 @@ export function ProfilesScreen({
   const [editorKind, setEditorKind] = useState<Kind | null>(null);
   const [editingExisting, setEditingExisting] = useState(false);
   const [form, setForm] = useState<ProfileForm>({ ...EMPTY_FORM });
+  const [deleteTarget, setDeleteTarget] = useState<ProfileEntry | null>(null);
+  const [picking, setPicking] = useState(false);
   const [saving, setSaving] = useState(false);
   const [operationError, setOperationError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -75,7 +97,7 @@ export function ProfilesScreen({
   const visibleCount = filter === "all" ? total : filter === "python" ? countPython : countDocker;
   const listName = filter === "all" ? "전체" : filter === "python" ? "Python" : "Docker";
   const available = native && catalog?.available === true;
-  const busy = saving || catalogBusy || detailsBusy || testBusy;
+  const busy = picking || saving || catalogBusy || detailsBusy || testBusy;
   useScreenBusy(onBusyChange, busy);
 
   useEffect(() => {
@@ -125,11 +147,6 @@ export function ProfilesScreen({
 
   function beginEditor(kind: Kind, existing = false) {
     if (existing && (!selected || selected.kind !== kind || !details)) return;
-    if (!existing) {
-      // The All view remains All; a specific kind view switches to the requested kind.
-      setFilter(filterAfterProfileAdd(filter, kind));
-      setQuery("");
-    }
     setEditorKind(kind);
     setEditingExisting(existing);
     setOperationError("");
@@ -169,8 +186,10 @@ export function ProfilesScreen({
     if (issue) { setOperationError(issue); return; }
     const name = editorKind === "python" ? "Python" : "Docker";
     const replaces = profiles.some(profile => profile.alias === alias && profile[editorKind]);
-    if (replaces && !window.confirm(name + " 프로필 '" + alias +
-      "'의 기존 설정을 교체할까요? 다른 종류의 프로필은 유지됩니다.")) return;
+    if (replaces && !editingExisting) {
+      setOperationError("같은 이름의 " + name + " 프로필이 있습니다. 다른 이름을 입력하거나 기존 프로필을 수정하세요.");
+      return;
+    }
     setSaving(true);
     setOperationError("");
     try {
@@ -186,7 +205,7 @@ export function ProfilesScreen({
         })
       });
       setSelectedKey(editorKind + ":" + alias);
-      // Retain All after a successful add as well as while the editor is open.
+      // Change the list filter only after the profile has been saved.
       setFilter(filterAfterProfileAdd(filter, editorKind));
       setQuery("");
       setEditorKind(null);
@@ -224,12 +243,10 @@ export function ProfilesScreen({
   }
 
   async function remove() {
-    if (!available || busy || !selected) return;
-    const kind = selected.kind;
-    const alias = selected.alias;
+    if (!available || busy || !deleteTarget) return;
+    const kind = deleteTarget.kind;
+    const alias = deleteTarget.alias;
     const name = kind === "python" ? "Python" : "Docker";
-    if (!window.confirm(name + " 프로필 '" + alias +
-      "'만 등록 해제할까요? 같은 이름의 다른 실행 환경과 실제 파일은 유지됩니다.")) return;
     setSaving(true);
     setOperationError("");
     try {
@@ -239,6 +256,7 @@ export function ProfilesScreen({
       });
       setEditorKind(null);
       setEditingExisting(false);
+      setDeleteTarget(null);
       setTestResult(null);
       setSelectedKey(null);
       setRevision(previous => previous + 1);
@@ -294,64 +312,70 @@ export function ProfilesScreen({
         <CircleHelp size={16}/> Tauri 전용 CLI의 실행 환경 목록을 읽을 수 없습니다. 런타임 상태를 확인하세요.
       </div>}
 
-      {editorKind !== null && <section className="profiles-editor" aria-labelledby="profiles-editor-title">
+      {editorKind !== null && <ProfileModal titleId="profiles-editor-title" busy={saving || picking} onClose={() => setEditorKind(null)}>
         <div className="profiles-panel-heading">
           <div>
-            <p>{editorKind === "python" ? "PYTHON PROFILE" : "DOCKER PROFILE"}</p>
-            <h2 id="profiles-editor-title">{editorKind === "python" ? "Python" : "Docker"} {editingExisting ? "설정 교체" : "프로필 등록"}</h2>
+
+            <h2 id="profiles-editor-title">{editorKind === "python" ? "Python" : "Docker"} {editingExisting ? "프로필 수정" : "프로필 추가"}</h2>
           </div>
-          <button type="button" className="profiles-icon-button" disabled={saving}
+          <button type="button" className="profiles-icon-button" disabled={saving || picking}
             onClick={() => setEditorKind(null)} aria-label="편집 닫기"><X size={17}/></button>
         </div>
         <form className="profiles-form" onSubmit={event => { event.preventDefault(); void save(); }}>
-          <label>프로필 별칭
+          {editingExisting ? <div className="profiles-editing-name"><strong>{form.alias}</strong>
+            <HelpTooltip topic="프로필 이름">이름을 바꾸려면 새 프로필을 추가하세요.</HelpTooltip></div> : <label>프로필 이름
             <input value={form.alias} maxLength={64} spellCheck={false} autoComplete="off"
-              readOnly={editingExisting} disabled={saving}
-              onChange={event => setField("alias", event.target.value)} placeholder="예: local-dev"/>
-          </label>
-          <p className="profiles-hint">
-            {editingExisting ? "기존 프로필 설정을 변경합니다. 별칭을 바꾸려면 새 프로필을 등록하세요." :
-              "동일한 별칭이 다른 종류에 있어도 별도 프로필로 등록됩니다."}
-          </p>
+              disabled={saving || picking} autoFocus onChange={event => setField("alias", event.target.value)} placeholder="예: local-dev"/>
+          </label>}
           {editorKind === "python" ? <>
-            <label>Python 실행 파일의 절대 경로
-              <input value={form.pythonPath} disabled={saving} maxLength={512} spellCheck={false}
+            <label>Python 실행 파일
+              <span className="profiles-path-input"><input autoFocus={editingExisting} value={form.pythonPath} disabled={saving || picking} maxLength={512} spellCheck={false}
                 onChange={event => setField("pythonPath", event.target.value)}
                 placeholder={"C:\\Users\\me\\miniconda3\\envs\\dev\\python.exe"}/>
+              <button type="button" className="profiles-button secondary" disabled={saving || picking} onClick={async () => {
+                setPicking(true);
+                try {
+                  const path = await pickPythonExecutable();
+                  if (path) setField("pythonPath", path);
+                } catch (error) { setOperationError(failure(error)); }
+                finally { setPicking(false); }
+              }}>{picking ? "선택 중…" : "파일 선택"}</button></span>
             </label>
-            <p className="profiles-hint">현재 존재하는 python.exe를 지정합니다. 등록 시 CLI가 실행 가능 여부를 확인합니다.</p>
+
           </> : <>
-            <label>Docker Compose 파일 (프로젝트 상대 경로)
-              <input value={form.composeFile} disabled={saving} maxLength={512} spellCheck={false}
+            <label>Compose 파일
+              <input value={form.composeFile} disabled={saving || picking} maxLength={512} spellCheck={false}
                 onChange={event => setField("composeFile", event.target.value)} placeholder="compose.yaml"/>
+              <span className="profiles-hint">프로젝트 폴더 기준 상대 경로</span>
             </label>
             <div className="profiles-form-grid">
               <label>Compose 프로젝트 이름
-                <input value={form.projectName} disabled={saving} maxLength={80} spellCheck={false}
+                <input value={form.projectName} disabled={saving || picking} maxLength={80} spellCheck={false}
                   onChange={event => setField("projectName", event.target.value)} placeholder="my-app"/>
               </label>
-              <label>서비스 (쉼표 구분)
-                <input value={form.services} disabled={saving} maxLength={512} spellCheck={false}
-                  onChange={event => setField("services", event.target.value)} placeholder="api,db"/>
+              <label>서비스
+                <input value={form.services} disabled={saving || picking} maxLength={512} spellCheck={false}
+                  onChange={event => setField("services", event.target.value)} placeholder="api, db"/>
               </label>
             </div>
-            <label>제어 서비스 (선택)
-              <input value={form.controlServices} disabled={saving} maxLength={512} spellCheck={false}
+            <div className="profiles-form-field"><span className="profiles-label-help"><label htmlFor="profiles-control-services">제어 서비스 (선택)</label><HelpTooltip topic="제어 서비스">시작·중지·재시작을 허용할 서비스입니다. 위 서비스 중에서 쉼표로 구분해 입력하세요.</HelpTooltip></span>
+              <input id="profiles-control-services" value={form.controlServices} disabled={saving || picking} maxLength={512} spellCheck={false}
                 onChange={event => setField("controlServices", event.target.value)} placeholder="api"/>
-            </label>
-            <p className="profiles-hint">Docker 설정만 등록합니다. 데몬 접속이나 컨테이너 실행은 수행하지 않습니다.</p>
+            </div>
+
           </>}
           {operationError && <div className="profiles-error" role="alert"><AlertCircle size={15}/>{operationError}</div>}
           <div className="profiles-form-actions">
-            <button type="button" className="profiles-button secondary" disabled={saving}
+            <button type="button" className="profiles-button secondary" disabled={saving || picking}
               onClick={() => { setEditorKind(null); setOperationError(""); }}>취소</button>
-            <button type="submit" className="profiles-button primary" disabled={!available || saving}>
+            <button type="submit" className="profiles-button primary" disabled={!available || saving || picking}>
               {saving && <LoaderCircle size={15} className="profiles-spinning"/>}
-              {editingExisting ? (editorKind === "python" ? "Python" : "Docker") + " 설정 저장" : (editorKind === "python" ? "Python" : "Docker") + " 등록"}
+              {editingExisting ? "저장" : "추가"}
             </button>
+            {editorKind === "docker" && <HelpTooltip topic={editingExisting ? "설정 저장" : "Docker 추가"}>설정만 저장하며, 컨테이너를 실행하지 않습니다.</HelpTooltip>}
           </div>
         </form>
-      </section>}
+      </ProfileModal>}
 
       <div className="profiles-layout">
         <section className="profiles-list-panel" aria-labelledby="profiles-list-heading">
@@ -391,10 +415,13 @@ export function ProfilesScreen({
         <section className="profiles-detail-panel" aria-labelledby="profiles-detail-title">
           <div className="profiles-panel-heading">
             <div><h2 id="profiles-detail-title">{kindName} 상세</h2></div>
-            {selected && <button type="button" className="profiles-button secondary"
+            {selected && <div className="profiles-inspect-actions">
+              <button type="button" className="profiles-button secondary"
               disabled={!available || busy} onClick={() => { void inspect(); }}>
               <Activity size={15}/>{testBusy ? "검사 중..." :
-                selectedKind === "python" ? "실행 파일 검사" : "설정 확인"}</button>}
+                selectedKind === "python" ? "실행 파일 검사" : "설정 확인"}</button>
+              {selectedKind === "docker" && <HelpTooltip topic="설정 확인">데몬·컨테이너 실행 여부는 확인하지 않습니다.</HelpTooltip>}
+              </div>}
           </div>
           {!selected ? <div className="profiles-empty profiles-inspector-empty">
             <Layers size={27}/><strong>조회할 {kindName} 프로필을 선택하세요.</strong>
@@ -423,7 +450,7 @@ export function ProfilesScreen({
                     <p className="profiles-field-label">실행 파일</p>
                     <code className="profiles-path">{details?.python ?? (detailsBusy ? "조회 중..." : "상세 확인 필요")}</code>
                   </div>
-                  <p className="profiles-kind-description">Python 실행 파일의 가용성과 버전을 확인할 수 있습니다.</p>
+
                 </> : <>
                   <div className="profiles-kind-title">
                     <Box size={18}/><strong>Docker Compose 실행 환경</strong><span>등록됨</span>
@@ -438,16 +465,16 @@ export function ProfilesScreen({
                     <div><span>서비스</span><strong>{details?.docker?.services.join(", ") || "정보 없음"}</strong></div>
                     <div><span>제어 서비스</span><strong>{details?.docker?.controlServices.join(", ") || "지정되지 않음"}</strong></div>
                   </div>
-                  <p className="profiles-kind-description">Docker 설정 검사만 지원합니다. 데몬·컨테이너 실행 여부는 확인하지 않습니다.</p>
+
                 </>}
                 <div className="profiles-card-actions">
                   <button type="button" className="profiles-button secondary"
                     disabled={!available || busy || !details} onClick={() => beginEditor(selectedKind, true)}>
-                    {kindName} 설정 / 교체
+                    프로필 수정
                   </button>
                   <button type="button" className="profiles-button danger"
-                    disabled={!available || busy} onClick={() => { void remove(); }}>
-                    <Trash2 size={14}/> {kindName} 제거
+                    disabled={!available || busy} onClick={() => { setOperationError(""); setDeleteTarget(selected); }}>
+                    <Trash2 size={14}/> 프로필 삭제
                   </button>
                 </div>
               </div>
@@ -471,5 +498,16 @@ export function ProfilesScreen({
         </section>
       </div>
     </div>
+    {deleteTarget && <ProfileModal titleId="profiles-delete-title" busy={saving} compact onClose={() => setDeleteTarget(null)}>
+      <div className="profiles-panel-heading"><h2 id="profiles-delete-title">‘{deleteTarget.alias}’ 프로필을 삭제할까요?</h2></div>
+      <div className="profiles-form">
+        <p className="profiles-hint">{deleteTarget.kind === "python" ? "Python" : "Docker"} 프로필 등록이 해제됩니다. 실제 파일은 유지됩니다.</p>
+        {operationError && <div className="profiles-error" role="alert">{operationError}</div>}
+        <div className="profiles-form-actions">
+          <button type="button" autoFocus className="profiles-button secondary" disabled={saving || picking} onClick={() => setDeleteTarget(null)}>취소</button>
+          <button type="button" className="profiles-button danger" disabled={busy} onClick={() => { void remove(); }}>{saving ? "삭제 중…" : "삭제"}</button>
+        </div>
+      </div>
+    </ProfileModal>}
   </div>;
 }

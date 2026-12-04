@@ -36,6 +36,7 @@ pub struct CatalogInspection {
     pub available: bool,
     pub projects: Vec<CatalogRepository>,
     pub profiles: Vec<CatalogProfile>,
+    pub default_project_id: Option<String>,
     pub details: String,
 }
 
@@ -85,22 +86,23 @@ fn inspect_catalog() -> Result<CatalogInspection, String> {
     // the native layer only adapts the response to presentation-safe fields.
     let catalog = (|| {
         let snapshot = managed_cli::read_combined_catalog()?;
+        let default_project_id = snapshot["defaultProjectId"].as_str().filter(|id| valid_identifier(id)).map(str::to_owned);
         let projects = repositories(snapshot.clone())?;
         let profiles = profiles(snapshot)?;
-        Ok::<_, String>((projects, profiles))
+        Ok::<_, String>((projects, profiles, default_project_id))
     })();
-    let (available, projects, profiles, details) = match catalog {
-        Ok((projects, profiles)) => (
-            true, projects, profiles,
+    let (available, projects, profiles, default_project_id, details) = match catalog {
+        Ok((projects, profiles, default_project_id)) => (
+            true, projects, profiles, default_project_id,
             "Tauri 전용 CLI에 등록된 작업 디렉터리 목록입니다. 프로젝트 전환 없이 여러 항목에 접근할 수 있으며, 프로필은 현재 조회 전용입니다.".into(),
         ),
         Err(reason) => (
-            false, vec![], vec![],
+            false, vec![], vec![], None,
             format!("격리된 CLI 목록을 조회하지 못했습니다: {reason}"),
         ),
     };
     Ok(CatalogInspection {
-        available, projects, profiles, details,
+        available, projects, profiles, default_project_id, details,
     })
 }
 

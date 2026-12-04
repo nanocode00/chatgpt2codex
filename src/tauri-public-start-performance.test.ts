@@ -22,8 +22,9 @@ describe("isolated Tauri Quick Tunnel start defers only duplicate public HTTPS w
   });
 
   it("retains native pinned HTTPS verification and periodic UI refresh", () => {
-    expect(screen).toContain("setOwnedPublicHealth(await inspectOwnedPublicTunnelHealth())");
-    expect(screen).toContain("window.setInterval(() => { void checkOwnedPublicHealth(); }, 30_000)");
+    expect(screen).toContain("const result = await inspectOwnedPublicTunnelHealth();");
+    expect(screen).toContain("setOwnedPublicHealth(result);");
+    expect(screen).toMatch(/setInterval\(\(\) => \{\s*void refreshOwnedStatus\(\);[\s\S]*?void checkOwnedPublicHealth\(\);[\s\S]*?refreshSeconds \* 1000/);
     expect(nativeProbe).toContain('quick_tunnel_health_url(&connector)');
     expect(nativeProbe).toContain('redirects(0)');
     expect(nativeProbe).toContain('valid_health_response(status, &bytes)');

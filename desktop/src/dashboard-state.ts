@@ -37,3 +37,6 @@ export function storedPublicPreference(value: string | null): boolean {
 export function startAction(preferPublic: boolean): "start" | "start-public" {
   return preferPublic ? "start-public" : "start";
 }
+
+export const REFRESH_INTERVALS = [10, 15, 30, 60] as const;
+export const DEFAULT_REFRESH_SECONDS = 30;

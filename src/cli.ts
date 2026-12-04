@@ -11,7 +11,10 @@
  */
 
 import { execFile, spawn } from "node:child_process";
+import { fetchPublicBinaryFromUrl } from "./assets/image-url.js";
+import { Resolver } from "node:dns/promises";
 import { promises as fs } from "node:fs";
+import { createServer as createNodeHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -45,7 +48,8 @@ import {
   signalRuntimeCatalogReload,
   type RuntimeCatalogReloadSummary,
 } from "./runtime/live-reload.js";
-import { startWindowsReloadControl } from "./runtime/windows-reload.js";
+import { normalizePublicHostname, readLegacyWindowsTunnel, readWindowsTunnelToken, saveWindowsTunnelToken } from "./runtime/windows-tunnel-credentials.js";
+import { requestWindowsReloadControl, startWindowsReloadControl, type PublicControlRequest } from "./runtime/windows-reload.js";
 import { deferPublicHealthOnStart, publicHealthAtStart } from "./runtime/public-start-health-policy.js";
 import { readRuntimeLogTail } from "./runtime/log-tail.js";
 import {
@@ -69,18 +73,25 @@ import {
   normalizeRepositoryId,
   readManagedProfiles,
   readManagedRepositories,
+  listRegisteredRepositories,
+  unregisteredProjects,
   slugRepositoryName,
   testPythonProfile,
   writeManagedProfiles,
   writeManagedRepositories,
   type ManagedDockerProfile,
 } from "./runtime/catalog.js";
+import { applyConfigImport, CONFIG_BACKUP_MAX_BYTES, exportConfigBackup, prepareConfigImport } from "./runtime/config-backup.js";
 import { forceReleaseWorkspaceLock, listWorkspaceLocks } from "./workspace/operation-lock.js";
 import {
   durableJobLogs,
+  jobDirectory,
   listDurableJobs,
   readDurableJob,
-  setDurableJobStatus,
+  transitionDurableJob,
+  createDurableJob,
+  jobNextActions,
+  recordJobProgress,
 } from "./runtime/jobs.js";
 
 const execFileAsync = promisify(execFile);
@@ -102,6 +113,7 @@ function printHelp(): void {
     "Runtime:",
     "  start       Start an HTTP c2c instance in the background",
     "  stop        Stop an instance",
+    "  public      Manage public address settings or toggle a running Windows tunnel",
     "  restart     Restart an instance",
     "  reload      Reload live-safe profile/repository configuration",
     "  status      Show one or all running instances",
@@ -118,7 +130,8 @@ function printHelp(): void {
     "  profile     Manage persistent Python/Docker runtime profiles",
     "  repository  Manage persistent repository registrations",
     "  lock        Inspect or recover workspace operation locks",
-    "  job         Inspect, resume, or cancel durable coding jobs",
+    "  job         Inspect or change the state of durable coding jobs",
+    "              job list [--instance <name> | --all] (default: default instance)",
     "  owner-token Manage the HTTP owner token",
     "  control     Manage local desktop-control approvals",
     "",
@@ -359,7 +372,12 @@ async function applyStartupProjectSelection(ctx: ToolContext, flags: Record<stri
   const activeProject = typeof flags["active-project"] === "string" ? flags["active-project"] : undefined;
   const activeProjectRoot =
     typeof flags["active-project-root"] === "string" ? path.resolve(flags["active-project-root"]) : undefined;
-  if (!activeProject && !activeProjectRoot) return;
+  if (!activeProject && !activeProjectRoot) {
+    if (flags["clear-active-project"] === true) {
+      await ctx.store.setSession({ activeProjectId: null, mode: "observe", lease: null });
+    }
+    return;
+  }
 
   const entries = ctx.registry.length > 0 ? ctx.registry : await ctx.store.loadProjects();
   let entry: ProjectRegistryEntry | undefined;
@@ -485,11 +503,28 @@ async function cmdServeHttp(flags: Record<string, string | boolean>): Promise<vo
       shutdown(0);
     },
   });
-  const running = createHttpServer(ctx, httpConfig);
-  const { app } = running;
-  closeHttpServer = running.close;
+  const livePublic = process.platform === "win32" && flags["live-public"] === true;
+  const localOrigin = `http://127.0.0.1:${port}`;
+  const running = createHttpServer(ctx, livePublic ? { ...httpConfig, publicUrl: localOrigin } : httpConfig);
+  let publicServer: ReturnType<typeof createHttpServer> | undefined;
+  if (livePublic && new URL(publicUrl).protocol === "https:") {
+    publicServer = createHttpServer(ctx, { ...httpConfig, idleShutdownMs: undefined });
+  }
+  closeHttpServer = () => {
+    publicServer?.close();
+    running.close();
+  };
 
-  httpServer = app.listen(port, host, () => {
+  httpServer = createNodeHttpServer((req, res) => {
+    const endpoint = publicServer && new URL(publicServer.config.publicUrl);
+    const requestHost = req.headers.host?.toLowerCase();
+    if (endpoint && (requestHost === endpoint.hostname || requestHost === endpoint.host ||
+        (!endpoint.port && requestHost === endpoint.hostname + ":443"))) {
+      publicServer!.app(req, res);
+    } else {
+      running.app(req, res);
+    }
+  }).listen(port, host, () => {
     console.error(`chatgpt2codex serve --http: listening on http://${host}:${port}/mcp`);
     console.error(`chatgpt2codex serve --http: public URL ${publicUrl}/mcp`);
     console.error(`chatgpt2codex serve --http: workspace=${ctx.workspaceRoot}`);
@@ -510,11 +545,76 @@ async function cmdServeHttp(flags: Record<string, string | boolean>): Promise<vo
     publicUrl,
     startedAt: Date.now(),
   };
+  async function changePublic(request: PublicControlRequest) {
+    const current = await readRuntimeInstance(ctx.stateDir, instance);
+    if (shuttingDown || current?.pid !== process.pid || current.startedAt !== runtimeRecord.startedAt) {
+      throw new Error("runtime identity changed");
+    }
+    if (request.operation === "public-disable") {
+      // Disable the public router before terminating the tunnel. Local MCP
+      // sessions stay in the original router throughout.
+      publicServer?.close();
+      publicServer = undefined;
+      ctx.config.publicUrl = localOrigin;
+      if (current.tunnelPid && isProcessAlive(current.tunnelPid)) {
+        if (!(await runtimeTunnelMatchesRecord(current))) throw new Error("cannot verify tunnel process identity");
+        process.kill(current.tunnelPid, "SIGTERM");
+        for (let attempt = 0; attempt < 50 && isProcessAlive(current.tunnelPid); attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        if (isProcessAlive(current.tunnelPid)) throw new Error("tunnel did not stop");
+      }
+      const { tunnelPid: _pid, tunnelLogPath: _log, tunnelStartedAt: _startedAt, ...local } = current;
+      await writeRuntimeInstance(ctx.stateDir, { ...local, tunnelMode: "none", publicUrl: localOrigin });
+      return;
+    }
+
+    if (current.tunnelPid && isProcessAlive(current.tunnelPid)) {
+      if (!publicServer || !(await runtimeTunnelMatchesRecord(current))) throw new Error("existing tunnel must be stopped first");
+      return;
+    }
+    const tunnel = await startCloudflareTunnel({
+      stateDir: ctx.stateDir, instance, localUrl: localOrigin,
+      publicHostname: request.hostname, tunnelName: request.tunnelName,
+      credential: request.credential, env: withoutTunnelCredentials(process.env),
+    });
+    let replacement: ReturnType<typeof createHttpServer> | undefined;
+    const previousOrigin = ctx.config.publicUrl;
+    try {
+      if (shuttingDown) throw new Error("runtime is shutting down");
+      ctx.config.publicUrl = tunnel.publicUrl;
+      replacement = createHttpServer(ctx, { ...httpConfig, publicUrl: tunnel.publicUrl, idleShutdownMs: undefined });
+      await writeRuntimeInstance(ctx.stateDir, {
+        ...current, tunnelMode: "cloudflare", tunnelPid: tunnel.pid,
+        tunnelLogPath: tunnel.logPath, tunnelStartedAt: tunnel.startedAt, publicUrl: tunnel.publicUrl,
+      });
+      publicServer?.close();
+      publicServer = replacement;
+    } catch (error) {
+      ctx.config.publicUrl = previousOrigin;
+      replacement?.close();
+      if (isProcessAlive(tunnel.pid)) process.kill(tunnel.pid, "SIGTERM");
+      throw error;
+    }
+  }
+
   await writeRuntimeInstance(ctx.stateDir, runtimeRecord);
   if (process.platform === "win32") {
     try {
       stopWindowsReload = await startWindowsReloadControl(
         ctx.stateDir, runtimeRecord, () => reloadLiveRuntimeConfiguration(ctx),
+        livePublic ? async request => {
+          try { await changePublic(request); }
+          catch (error) {
+            const { redact } = await import("./policy/secrets.js");
+            let message = error instanceof Error ? error.message : String(error);
+            if (request.operation === "public-enable" && request.credential) {
+              message = message.replaceAll(request.credential, "[REDACTED]");
+            }
+            console.error("c2c public:", redact(message));
+            throw error;
+          }
+        } : undefined,
       );
     } catch {
       // A failed reload listener must not break an otherwise healthy MCP
@@ -581,16 +681,16 @@ async function cmdInit(flags: Record<string, string | boolean>): Promise<void> {
   }
 }
 
-async function readStdin(): Promise<string> {
-  return await new Promise((resolve, reject) => {
-    let value = "";
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (chunk) => {
-      value += chunk;
-    });
-    process.stdin.on("end", () => resolve(value));
-    process.stdin.on("error", reject);
-  });
+async function readStdin(maxBytes = Infinity): Promise<string> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of process.stdin) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.length;
+    if (bytes > maxBytes) throw new Error("stdin exceeds the input size limit");
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 async function cmdConfig(positional: string[], flags: Record<string, string | boolean>): Promise<void> {
@@ -668,62 +768,29 @@ async function cmdConfig(positional: string[], flags: Record<string, string | bo
   }
 
   if (action === "export") {
-    const bundle = {
-      version: 1,
-      containsSecrets: false,
-      config: await readRuntimeConfig(configDir),
-      profiles: await readManagedProfiles(configDir),
-      repositories: await readManagedRepositories(configDir),
-    };
-    console.log(JSON.stringify(bundle, null, 2));
+    console.log(JSON.stringify(await exportConfigBackup(configDir), null, 2));
     return;
   }
 
   if (action === "import") {
-    if (!flags.stdin) throw new Error("usage: c2c config import --stdin");
+    if (!flags.stdin) throw new Error("usage: c2c config import --stdin [--preview|--expect <revision>]");
     let parsed: unknown;
     try {
-      parsed = JSON.parse(await readStdin());
+      parsed = JSON.parse(await readStdin(CONFIG_BACKUP_MAX_BYTES));
     } catch {
-      throw new Error("config import input must be valid JSON");
+      throw new Error("config import input must be valid JSON within the size limit");
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("config import bundle must be an object");
+    const plan = await prepareConfigImport(configDir, parsed);
+    if (flags.preview === true) {
+      console.log(JSON.stringify({ changes: plan.changes, revision: plan.revision }));
+      return;
     }
-    const bundle = parsed as Record<string, unknown>;
-    if (bundle.version !== 1) throw new Error("unsupported config import bundle version");
-    if (bundle.containsSecrets !== false) throw new Error("config import bundle must explicitly declare containsSecrets=false");
-    if (!bundle.config || !bundle.profiles || !bundle.repositories) {
-      throw new Error("config import bundle must include config, profiles, and repositories");
+    if (flags.expect !== undefined && flags.expect !== plan.revision) {
+      throw new Error("configuration changed after preview; review the import again");
     }
-
-    const incomingConfig = bundle.config as Awaited<ReturnType<typeof readRuntimeConfig>>;
-    const incomingProfiles = bundle.profiles as Awaited<ReturnType<typeof readManagedProfiles>>;
-    const incomingRepositories = bundle.repositories as Awaited<ReturnType<typeof readManagedRepositories>>;
-    const currentConfig = await readRuntimeConfig(configDir);
-    const currentProfiles = await readManagedProfiles(configDir);
-    const currentRepositories = await readManagedRepositories(configDir);
-
-    await writeRuntimeConfig(configDir, {
-      version: 1,
-      defaults: { ...currentConfig.defaults, ...incomingConfig.defaults },
-      instances: { ...currentConfig.instances, ...incomingConfig.instances },
-    });
-    await writeManagedProfiles(configDir, {
-      version: 1,
-      python: { ...currentProfiles.python, ...incomingProfiles.python },
-      docker: { ...currentProfiles.docker, ...incomingProfiles.docker },
-    });
-    const repositoriesById = new Map(currentRepositories.repositories.map((repo) => [repo.id, repo]));
-    for (const repo of incomingRepositories.repositories) repositoriesById.set(repo.id, repo);
-    await writeManagedRepositories(configDir, {
-      version: 1,
-      repositories: [...repositoriesById.values()].sort((a, b) => a.id.localeCompare(b.id)),
-    });
+    await applyConfigImport(configDir, plan);
     console.log(JSON.stringify({
-      imported: true,
-      containsSecrets: false,
-      configDir,
+      imported: true, containsSecrets: false, configDir, changes: plan.changes.length,
       note: "Secrets are intentionally excluded; configure them separately with c2c secret.",
     }, null, 2));
     return;
@@ -941,18 +1008,26 @@ async function cmdRepository(positional: string[], flags: Record<string, string 
   const started = performance.now();
   const action = positional[0] ?? "list";
   const configDir = defaultConfigDir();
-  const data = await readManagedRepositories(configDir);
-
   if (action === "list") {
-    const repositories = await Promise.all(data.repositories.map(async (repo) => ({
-      ...repo,
-      available: await fs.stat(repo.root).then((st) => st.isDirectory()).catch(() => false),
-    })));
+    const repositories = await listRegisteredRepositories(configDir);
     console.log(JSON.stringify({ configDir, repositories }, null, 2));
     cliPerf("repository list", started);
     return;
   }
 
+  if (action === "discover") {
+    const instance = normalizeInstanceName(flags.instance);
+    const runtime = await readRuntimeInstance(defaultStateDir(), instance);
+    const workspace = typeof flags.workspace === "string"
+      ? path.resolve(flags.workspace)
+      : runtime?.workspace ?? (await runtimeHttpOptions(flags, {})).workspace;
+    const repositories = await listRegisteredRepositories(configDir);
+    const projects = unregisteredProjects(await scanWorkspace(workspace), repositories);
+    console.log(JSON.stringify({ workspace, projects }, null, 2));
+    return;
+  }
+
+  const data = await readManagedRepositories(configDir);
   if (action === "show") {
     const id = normalizeRepositoryId(positional[1] ?? "");
     const repo = data.repositories.find((item) => item.id === id);
@@ -985,6 +1060,12 @@ async function cmdRepository(positional: string[], flags: Record<string, string 
     data.repositories = data.repositories.filter((repo) => repo.id !== id);
     const removed = Boolean(existing);
     if (removed && existing) {
+      const config = await readRuntimeConfig(configDir);
+      const preferences = [config.defaults, ...Object.values(config.instances)].filter(settings => settings.repository === id);
+      if (preferences.length > 0) {
+        for (const settings of preferences) settings.repository = null;
+        await writeRuntimeConfig(configDir, config);
+      }
       await writeManagedRepositories(configDir, data);
       // Running MCP contexts also keep a remembered project registry. If a
       // managed repository is removed, drop precisely that managed ID/root
@@ -1007,42 +1088,46 @@ async function cmdRepository(positional: string[], flags: Record<string, string 
   }
 
   if (action === "use") {
-    const id = normalizeRepositoryId(positional[1] ?? "");
-    if (!data.repositories.some((repo) => repo.id === id)) throw new Error("repository not found: " + id);
+    const id = flags.clear === true && positional.length === 1 ? null : normalizeRepositoryId(positional[1] ?? "");
+    const repository = id ? data.repositories.find(repo => repo.id === id) : undefined;
+    if (id && !repository) throw new Error("repository not found: " + id);
+    if (repository) await inspectProjectRoot(repository.root, { projectId: repository.id, name: repository.name });
     const instance = typeof flags.instance === "string" ? normalizeInstanceName(flags.instance) : undefined;
-    await setRuntimeConfigValue(configDir, "repository", id, instance);
-    await unsetRuntimeConfigValue(configDir, "workspace", instance);
-    console.log(JSON.stringify({ selected: true, repository: id, instance: instance ?? "defaults" }));
+    const config = await readRuntimeConfig(configDir);
+    const settings = instance ? (config.instances[instance] ??= {}) : config.defaults;
+    settings.repository = id;
+    if (id) delete settings.workspace;
+    await writeRuntimeConfig(configDir, config);
+    console.log(JSON.stringify({ selected: id !== null, repository: id, instance: instance ?? "defaults" }));
     return;
   }
 
-  throw new Error("usage: c2c repository [list|show <id>|add <path>|remove <id>|use <id>]");
+  throw new Error("usage: c2c repository [list|discover|show <id>|add <path>|remove <id>|use <id>|use --clear]");
 }
 
 /** One canonical CLI request supplies both UI catalogs. The same validated
  * CLI-managed catalog readers back their individual terminal list commands. */
-async function cmdCatalog(positional: string[]): Promise<void> {
+async function cmdCatalog(positional: string[], flags: Record<string, string | boolean>): Promise<void> {
   if (positional.length !== 1 || positional[0] !== "list") {
     throw new Error("usage: c2c catalog list");
   }
   const started = performance.now();
   const configDir = defaultConfigDir();
-  const [repositoriesFile, profilesFile] = await Promise.all([
-    readManagedRepositories(configDir),
+  const [repositories, profilesFile] = await Promise.all([
+    listRegisteredRepositories(configDir),
     readManagedProfiles(configDir),
   ]);
-  const repositories = await Promise.all(
-    repositoriesFile.repositories.map(async (repo) => ({
-      ...repo,
-      available: await fs.stat(repo.root).then((st) => st.isDirectory()).catch(() => false),
-    })),
-  );
   const aliases = Array.from(new Set([
     ...Object.keys(profilesFile.python),
     ...Object.keys(profilesFile.docker),
   ])).sort();
+  const instance = typeof flags.instance === "string" ? normalizeInstanceName(flags.instance) : undefined;
+  const config = instance ? await readRuntimeConfig(configDir) : undefined;
+  const defaultProjectId = config && instance
+    ? { ...config.defaults, ...config.instances[instance] }.repository ?? null : null;
   console.log(JSON.stringify({
     configDir,
+    defaultProjectId,
     repositories,
     profiles: aliases.map((alias) => ({
       alias,
@@ -1081,17 +1166,55 @@ async function cmdLock(positional: string[], flags: Record<string, string | bool
 async function cmdJob(positional: string[], flags: Record<string, string | boolean>): Promise<void> {
   const action = positional[0] ?? "list";
   const stateDir = defaultStateDir();
+  if (flags.all !== undefined && (flags.all !== true || action !== "list" || flags.instance !== undefined)) {
+    throw new Error("usage: c2c job list [--instance <name> | --all]");
+  }
+  if (flags.instance === true) throw new Error("--instance requires an instance name");
+  const instance = normalizeInstanceName(flags.instance);
+  const directory = jobDirectory(stateDir, instance);
 
   if (action === "list") {
-    console.log(JSON.stringify({ stateDir, jobs: await listDurableJobs(stateDir) }, null, 2));
+    const jobs = await listDurableJobs(stateDir, flags.all === true ? undefined : directory);
+    console.log(JSON.stringify({ stateDir, jobs }, null, 2));
+    return;
+  }
+
+  if (action === "create") {
+    if (typeof flags.goal !== "string") throw new Error("usage: c2c job create --goal <text> [--project <id>] [--max-turns <1–50>]");
+    const job = await createDurableJob(directory, {
+      goal: flags.goal,
+      projectId: typeof flags.project === "string" ? flags.project : undefined,
+      maxTurns: flags["max-turns"] === undefined ? undefined : Number(flags["max-turns"] === true ? NaN : flags["max-turns"]),
+    });
+    console.log(JSON.stringify(job));
     return;
   }
 
   const id = positional[1];
-  if (!id) throw new Error("usage: c2c job <status|logs|resume|cancel> <job-id>");
+  if (!id) throw new Error("usage: c2c job <status|logs|pause|resume|block|complete|cancel> <job-id>");
+
+  if (action === "record") {
+    if (typeof flags.result !== "string") throw new Error("usage: c2c job record <id> --result <text>");
+    const before = await readDurableJob(stateDir, id, directory);
+    if (!before) throw new Error("job not found: " + id);
+    const { filePath: _file, turns: _turns, ...job } = await recordJobProgress(before.filePath, flags.result);
+    console.log(JSON.stringify(job));
+    return;
+  }
+
+  if (action === "next") {
+    const before = await readDurableJob(stateDir, id, directory);
+    if (!before) throw new Error("job not found: " + id);
+    const raw = flags["steps-json"];
+    if (raw === true) throw new Error("--steps-json requires a JSON array");
+    const job = typeof raw === "string" ? await jobNextActions(before.filePath, JSON.parse(raw)) : before;
+    console.log(JSON.stringify({ id: job.id, manualNextActions: job.manualNextActions,
+      nextActions: job.nextActions, updatedAt: job.updatedAt }));
+    return;
+  }
 
   if (action === "status") {
-    const job = await readDurableJob(stateDir, id);
+    const job = await readDurableJob(stateDir, id, directory);
     if (!job) throw new Error("job not found: " + id);
     const { filePath: _filePath, turns: _turns, ...summary } = job;
     console.log(JSON.stringify(summary, null, 2));
@@ -1104,14 +1227,14 @@ async function cmdJob(positional: string[], flags: Record<string, string | boole
         ? Number.parseInt(flags.limit, 10)
         : 10;
     if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw new Error("--limit must be an integer from 1 to 50");
-    const logs = await durableJobLogs(stateDir, id, limit);
+    const logs = await durableJobLogs(stateDir, id, limit, directory);
     if (!logs) throw new Error("job not found: " + id);
     console.log(JSON.stringify(logs, null, 2));
     return;
   }
 
-  if (action === "cancel" || action === "resume") {
-    const job = await setDurableJobStatus(stateDir, id, action === "cancel" ? "canceled" : "active");
+  if (action === "cancel" || action === "resume" || action === "pause" || action === "block" || action === "complete") {
+    const job = await transitionDurableJob(stateDir, id, action, typeof flags.reason === "string" ? flags.reason : undefined, directory);
     if (!job) throw new Error("job not found: " + id);
     console.log(JSON.stringify({
       id,
@@ -1119,6 +1242,8 @@ async function cmdJob(positional: string[], flags: Record<string, string | boole
       projectId: job.projectId ?? null,
       turnCount: job.turnCount,
       nextActions: job.nextActions,
+      availableActions: job.availableActions,
+      statusReason: job.statusReason,
       ...(action === "resume"
         ? {
             instruction:
@@ -1129,7 +1254,7 @@ async function cmdJob(positional: string[], flags: Record<string, string | boole
     return;
   }
 
-  throw new Error("usage: c2c job [list|status <id>|logs <id> [--limit N]|resume <id>|cancel <id>]");
+  throw new Error("usage: c2c job [list|status <id>|next <id> [--steps-json <array>]|record <id> --result <text>|logs <id> [--limit N]|pause <id>|resume <id>|block <id> --reason <text>|complete <id>|cancel <id>]");
 }
 
 async function cmdOwnerToken(flags: Record<string, string | boolean>): Promise<void> {
@@ -1408,22 +1533,67 @@ async function cmdDoctor(flags: Record<string, string | boolean>): Promise<void>
   );
 }
 
+async function migrateLegacyTunnelHostname(configDir: string, instance: string, config: Awaited<ReturnType<typeof readRuntimeConfig>>) {
+  const settings = { ...config.defaults, ...config.instances[instance] };
+  if (settings.publicAddressMode || settings.publicHostname) return config;
+  const legacy = await readLegacyWindowsTunnel(instance);
+  return legacy ? setRuntimeConfigValue(configDir, "public-hostname", legacy.hostname, instance) : config;
+}
+
+async function cmdPublicConfig(positional: string[], flags: Record<string, string | boolean>) {
+  const action = positional[0] ?? "show";
+  const instance = normalizeInstanceName(flags.instance);
+  const configDir = defaultConfigDir();
+  const config = await readRuntimeConfig(configDir);
+  if (action === "show" && positional.length <= 1) {
+    const migrated = await migrateLegacyTunnelHostname(configDir, instance, config);
+    const effective = { ...migrated.defaults, ...migrated.instances[instance] };
+    const hostname = effective.publicAddressMode === "quick" ? null : effective.publicHostname ?? null;
+    console.log(JSON.stringify({ hostname, mode: hostname ? "named" : "quick" }));
+    return;
+  }
+  if (await readRuntimeInstance(defaultStateDir(), instance)) throw new Error("stop MCP before changing public address settings");
+  if (action === "quick" && positional.length === 1) {
+    const settings = config.instances[instance] ??= {};
+    delete settings.publicHostname;
+    settings.publicAddressMode = "quick";
+    await writeRuntimeConfig(configDir, config);
+    console.log(JSON.stringify({ hostname: null, mode: "quick" }));
+    return;
+  }
+  if (action === "named" && positional.length === 2 && flags.stdin === true) {
+    const hostname = normalizePublicHostname(positional[1]!);
+    const token = (await readStdin()).trim();
+    await saveWindowsTunnelToken(configDir, instance, hostname, token);
+    await setRuntimeConfigValue(configDir, "public-hostname", hostname, instance);
+    console.log(JSON.stringify({ hostname, mode: "named" }));
+    return;
+  }
+  throw new Error("usage: c2c public config <show|quick|named <hostname> --stdin> [--instance <name>]");
+}
+
 async function runtimeHttpOptions(
   flags: Record<string, string | boolean>,
   legacyEnv: NodeJS.ProcessEnv,
 ): Promise<{
   instance: string;
   workspace: string;
+  repositoryId?: string;
+  clearStartupProject: boolean;
   host: string;
   port: number;
   publicUrl: string;
   publicHostname?: string;
+  quickAddress: boolean;
   tunnel: TunnelMode;
   tunnelName?: string;
   portExplicit: boolean;
 }> {
   const instance = normalizeInstanceName(flags.instance);
-  const config = await readRuntimeConfig(defaultConfigDir());
+  const configDir = defaultConfigDir();
+  const original = await readRuntimeConfig(configDir);
+  const config = flags.tunnel === "cloudflare" && flags["public-hostname"] === undefined
+    ? await migrateLegacyTunnelHostname(configDir, instance, original) : original;
   const persisted = resolveRuntimeSettingsWithLegacy(config, instance, legacyEnv);
   const repositoryId =
     typeof flags.repository === "string"
@@ -1455,10 +1625,11 @@ async function runtimeHttpOptions(
   const tunnel: TunnelMode = flags["no-tunnel"]
     ? "none"
     : (tunnelFlag as TunnelMode | undefined) ?? persisted.tunnel ?? "none";
+  const quickAddress = flags["public-hostname"] === undefined && persisted.publicAddressMode === "quick";
   const publicHostname =
-    typeof flags["public-hostname"] === "string" ? flags["public-hostname"] : persisted.publicHostname;
+    typeof flags["public-hostname"] === "string" ? flags["public-hostname"] : quickAddress ? undefined : persisted.publicHostname;
   const tunnelName =
-    typeof flags["tunnel-name"] === "string" ? flags["tunnel-name"] : persisted.tunnelName;
+    typeof flags["tunnel-name"] === "string" ? flags["tunnel-name"] : quickAddress ? undefined : persisted.tunnelName;
   const publicUrl =
     typeof flags["public-url"] === "string"
       ? flags["public-url"]
@@ -1468,10 +1639,13 @@ async function runtimeHttpOptions(
   return {
     instance,
     workspace,
+    repositoryId,
+    clearStartupProject: flags.repository === undefined && persisted.repository === null,
     host,
     port,
     publicUrl,
     publicHostname,
+    quickAddress,
     tunnel,
     tunnelName,
     portExplicit: configuredPort !== undefined,
@@ -1504,6 +1678,48 @@ async function runtimeHealth(record: { host: string; port: number }): Promise<bo
     return false;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+type QuickHealth = "online" | "dns_local" | "dns_pending" | "dns_unavailable" | "https_failed";
+
+async function namedTunnelHealth(origin: string, hostname: string): Promise<QuickHealth> {
+  if (origin !== `https://${hostname}` || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(hostname)) return "https_failed";
+  try {
+    const bytes = await fetchPublicBinaryFromUrl(origin + "/healthz",
+      { maxBytes: 8192, maxRedirects: 0, timeoutMs: 4000 });
+    const body = JSON.parse(bytes.toString("utf8")) as { ok?: unknown; name?: unknown };
+    return body.ok === true && body.name === "chatgpt2codex" ? "online" : "https_failed";
+  } catch {
+    return "https_failed";
+  }
+}
+
+async function quickTunnelHealth(origin: string): Promise<QuickHealth> {
+  if (!/^https:\/\/[a-z0-9]+(?:-[a-z0-9]+)*\.trycloudflare\.com$/.test(origin)) return "https_failed";
+  try {
+    const response = await fetch(origin + "/healthz", { redirect: "error", signal: AbortSignal.timeout(4000) });
+    if (!response.ok) return "https_failed";
+    const body = await response.json() as { ok?: unknown; name?: unknown };
+    return body.ok === true && body.name === "chatgpt2codex" ? "online" : "https_failed";
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined;
+    if (cause?.code !== "ENOTFOUND" && cause?.code !== "EAI_AGAIN") return "https_failed";
+    const resolver = new Resolver({ timeout: 1500, tries: 1 });
+    resolver.setServers(["1.1.1.1"]);
+    try {
+      await resolver.resolve4(new URL(origin).hostname);
+      return "dns_local";
+    } catch (dnsError) {
+      const code = (dnsError as NodeJS.ErrnoException).code;
+      return code === "ENOTFOUND" || code === "ENODATA" ? "dns_pending" : "dns_unavailable";
+    }
+  }
+}
+
+class QuickTunnelRateLimit extends Error {
+  constructor() {
+    super("Cloudflare Quick Tunnel address issuance is rate limited (HTTP 429). Try again later or start locally.");
   }
 }
 
@@ -1563,6 +1779,7 @@ async function waitForQuickTunnelUrl(logPath: string, pid: number, attempts = 90
   for (let i = 0; i < attempts; i += 1) {
     if (!isProcessAlive(pid)) {
       const log = await fs.readFile(logPath, "utf8").catch(() => "");
+      if (/quick tunnel provisioning failed with status 429\b/i.test(log)) throw new QuickTunnelRateLimit();
       throw new Error("cloudflared exited before publishing a quick tunnel URL" + (log ? "\n" + log.slice(-4000) : ""));
     }
     const log = await fs.readFile(logPath, "utf8").catch(() => "");
@@ -1581,7 +1798,7 @@ async function startCloudflareTunnel(options: {
   tunnelName?: string;
   credential?: string;
   env?: NodeJS.ProcessEnv;
-}): Promise<{ pid: number; publicUrl: string; logPath: string }> {
+}): Promise<{ pid: number; publicUrl: string; logPath: string; startedAt: number }> {
   const managedExecutable = process.env.CHATGPT2CODEX_MANAGED_CLOUDFLARED?.trim();
   if (managedExecutable && (
     !path.isAbsolute(managedExecutable) ||
@@ -1602,7 +1819,7 @@ async function startCloudflareTunnel(options: {
 
   if (options.credential) {
     if (!options.publicHostname) throw new Error("public-hostname is required for a credential-backed Cloudflare tunnel");
-    args = ["tunnel", "--no-autoupdate", "run"];
+    args = ["tunnel", "--no-autoupdate", "run", "--url", options.localUrl];
     const credentialEnvName = ["TUNNEL", "TOKEN"].join("_");
     tunnelEnv = { ...baseEnv, [credentialEnvName]: options.credential };
     publicUrl = "https://" + options.publicHostname;
@@ -1616,9 +1833,10 @@ async function startCloudflareTunnel(options: {
   } else {
     args = ["tunnel", "--no-autoupdate", "--url", options.localUrl];
     const pid = await spawnDetachedLogged(cloudflaredExecutable, args, logPath);
+    const startedAt = Date.now();
     try {
       publicUrl = await waitForQuickTunnelUrl(logPath, pid);
-      return { pid, publicUrl, logPath };
+      return { pid, publicUrl, logPath, startedAt };
     } catch (err) {
       if (isProcessAlive(pid)) process.kill(pid, "SIGTERM");
       throw err;
@@ -1626,12 +1844,13 @@ async function startCloudflareTunnel(options: {
   }
 
   const pid = await spawnDetachedLogged(cloudflaredExecutable, args, logPath, tunnelEnv);
+  const startedAt = Date.now();
   await new Promise((resolve) => setTimeout(resolve, 800));
   if (!isProcessAlive(pid)) {
     const log = await fs.readFile(logPath, "utf8").catch(() => "");
     throw new Error("cloudflared exited during startup" + (log ? "\n" + log.slice(-4000) : ""));
   }
-  return { pid, publicUrl, logPath };
+  return { pid, publicUrl, logPath, startedAt };
 }
 
 async function cmdStatus(flags: Record<string, string | boolean>): Promise<void> {
@@ -1660,9 +1879,16 @@ async function cmdHealth(flags: Record<string, string | boolean>): Promise<void>
   const alive = record ? isProcessAlive(record.pid) : false;
   const healthy = record && alive ? await runtimeHealth(record) : false;
   const tunnelAlive = record?.tunnelPid !== undefined ? isProcessAlive(record.tunnelPid) : null;
+  const quickOnly = flags["quick-tunnel-check"] === true;
+  const quickHealth = quickOnly && record?.tunnelMode === "cloudflare" && healthy && tunnelAlive
+    ? typeof flags["named-health-host"] === "string"
+      ? await namedTunnelHealth(record.publicUrl, flags["named-health-host"])
+      : await quickTunnelHealth(record.publicUrl)
+    : null;
   const publicHealthy =
     flags["local-only"] === true
       ? null
+      : quickOnly ? quickHealth === "online"
       : record && record.tunnelMode === "cloudflare" && healthy && tunnelAlive
       ? await publicRuntimeHealth(record.publicUrl)
       : record?.tunnelMode === "cloudflare"
@@ -1675,10 +1901,37 @@ async function cmdHealth(flags: Record<string, string | boolean>): Promise<void>
     healthy,
     tunnelAlive,
     publicHealthy,
+    ...(quickOnly ? { quickHealth } : {}),
     endpoint: record ? record.publicUrl + "/healthz" : null,
   }));
   cliPerf("health", started);
   if (!healthy || (flags["local-only"] !== true && record?.tunnelMode === "cloudflare" && !publicHealthy)) process.exitCode = 1;
+}
+
+async function cmdPublic(positional: string[], flags: Record<string, string | boolean>): Promise<void> {
+  if (positional[0] === "config") return cmdPublicConfig(positional.slice(1), flags);
+  const operation = positional[0] === "on" ? "public-enable" : positional[0] === "off" ? "public-disable" : undefined;
+  if (!operation || positional.length !== 1) throw new Error("usage: c2c public <on|off> [--instance <name>]");
+  if (process.platform !== "win32") throw new Error("live public control currently requires Windows");
+  const instance = normalizeInstanceName(flags.instance);
+  const stateDir = defaultStateDir();
+  const record = await readRuntimeInstance(stateDir, instance);
+  if (!record || !isProcessAlive(record.pid) || !(await runtimeProcessMatchesRecord(record))) {
+    throw new Error("could not verify the running c2c instance: " + instance);
+  }
+  if (operation === "public-disable") {
+    await requestWindowsReloadControl(stateDir, record, { operation });
+  } else {
+    const runtimeEnv = await loadRuntimeEnvironment(defaultConfigDir());
+    const options = await runtimeHttpOptions({ ...flags, tunnel: "cloudflare", workspace: record.workspace }, runtimeEnv.fileEnv);
+    const credential = options.quickAddress ? undefined : await runtimeTunnelCredential(stateDir, instance, runtimeEnv.fileEnv, options.publicHostname);
+    await requestWindowsReloadControl(stateDir, record, {
+      operation, hostname: options.publicHostname, tunnelName: options.tunnelName, credential,
+    });
+  }
+  const updated = await readRuntimeInstance(stateDir, instance);
+  if (!updated || updated.pid !== record.pid) throw new Error("runtime identity changed during public control");
+  console.log(JSON.stringify({ instance, pid: updated.pid, publicUrl: updated.tunnelMode === "cloudflare" ? updated.publicUrl : null }));
 }
 
 async function cmdReload(flags: Record<string, string | boolean>): Promise<void> {
@@ -1721,6 +1974,15 @@ async function waitForPublicRuntimeHealth(publicUrl: string, attempts = 20): Pro
   return false;
 }
 
+async function runtimeTunnelCredential(stateDir: string, instance: string, legacyEnv: NodeJS.ProcessEnv, hostname?: string): Promise<string | undefined> {
+  const key = "CLOUDFLARED_TUNNEL_TOKEN";
+  return process.env[key]?.trim() ||
+    (hostname && await readWindowsTunnelToken(defaultConfigDir(), instance, hostname.toLowerCase())) ||
+    await getRuntimeSecret(stateDir, "cloudflare-token." + instance) ||
+    await getRuntimeSecret(stateDir, "cloudflare-token") ||
+    legacyEnv[key]?.trim() || undefined;
+}
+
 async function cmdStart(flags: Record<string, string | boolean>): Promise<void> {
   const started = performance.now();
   const runtimeEnv = await loadRuntimeEnvironment(defaultConfigDir());
@@ -1756,16 +2018,20 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
     throw new Error("owner token is not configured; run chatgpt2codex init first");
   }
 
+  const defaultRepository = options.repositoryId
+    ? (await readManagedRepositories(defaultConfigDir())).repositories.find(repo => repo.id === options.repositoryId)
+    : undefined;
+  if (options.repositoryId && !defaultRepository) throw new Error("configured repository is not registered: " + options.repositoryId);
+  const defaultProjectRoot = defaultRepository
+    ? (await inspectProjectRoot(defaultRepository.root, { projectId: defaultRepository.id, name: defaultRepository.name })).root
+    : undefined;
+
   let tunnelPid: number | undefined;
+  let tunnelStartedAt: number | undefined;
   let tunnelLogPath: string | undefined;
   if (options.tunnel === "cloudflare") {
     const tunnelStarted = performance.now();
-    const legacyCredentialKey = ["CLOUDFLARED", "TUNNEL", "TOKEN"].join("_");
-    const credential =
-      process.env[legacyCredentialKey]?.trim() ||
-      await getRuntimeSecret(stateDir, "cloudflare-token." + options.instance) ||
-      await getRuntimeSecret(stateDir, "cloudflare-token") ||
-      runtimeEnv.fileEnv[legacyCredentialKey]?.trim();
+    const credential = options.quickAddress ? undefined : await runtimeTunnelCredential(stateDir, options.instance, runtimeEnv.fileEnv, options.publicHostname);
     const tunnel = await startCloudflareTunnel({
       stateDir,
       instance: options.instance,
@@ -1776,6 +2042,7 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
       env: childEnv,
     });
     tunnelPid = tunnel.pid;
+    tunnelStartedAt = tunnel.startedAt;
     tunnelLogPath = tunnel.logPath;
     options.publicUrl = tunnel.publicUrl;
     cliPerf("start tunnel ready", tunnelStarted);
@@ -1793,18 +2060,21 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
     "--host", options.host,
     "--port", String(options.port),
     "--public-url", options.publicUrl,
+    ...(defaultProjectRoot ? ["--active-project-root", defaultProjectRoot, "--active-project-preset", "read-only"] : []),
+    ...(options.clearStartupProject ? ["--clear-active-project"] : []),
+    ...(process.platform === "win32" && options.host === "127.0.0.1" ? ["--live-public"] : []),
   ];
   const serverLogPath = path.join(stateDir, "logs", options.instance + ".server.log");
   const serverPid = await spawnDetachedLogged(process.execPath, args, serverLogPath, serverEnv);
 
-  // The isolated Windows Tauri preview often needs >4 seconds on cold
-  // starts. Its owned MCP may finish loading after the old 40x100ms probe,
-  // leaving a partial serve-owned record without tunnel metadata.
-  const attempts = options.instance === "tauri-preview-v1" ? 200 : 40;
+  // Windows cold starts can outlast the short health loop regardless of
+  // whether the server was started by the desktop app or from a terminal.
+  const windowsStartup = process.platform === "win32";
+  const attempts = windowsStartup ? 200 : 40;
   const healthy = await waitForRuntimeHealth(
     { host: options.host, port: options.port }, attempts,
     async () => (await readRuntimeInstance(stateDir, options.instance))?.pid === serverPid,
-    options.instance === "tauri-preview-v1" ? 20_000 : undefined,
+    windowsStartup ? 20_000 : undefined,
   );
   const record = await readRuntimeInstance(stateDir, options.instance);
   if (!healthy || !record || record.pid !== serverPid) {
@@ -1821,7 +2091,7 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
     }
     if (tunnelPid && isProcessAlive(tunnelPid)) {
       const candidate = record && {
-        ...record, tunnelPid, tunnelMode: options.tunnel,
+        ...record, tunnelPid, tunnelStartedAt, tunnelMode: options.tunnel,
         tunnelLogPath, publicUrl: options.publicUrl
       };
       if (candidate && await runtimeTunnelMatchesRecord(candidate)) {
@@ -1845,6 +2115,7 @@ async function cmdStart(flags: Record<string, string | boolean>): Promise<void> 
     pid: serverPid,
     serverLogPath,
     tunnelPid,
+    tunnelStartedAt,
     tunnelMode: options.tunnel,
     tunnelLogPath,
     publicUrl: options.publicUrl,
@@ -2013,6 +2284,9 @@ async function main(): Promise<void> {
     return;
   }
   switch (command) {
+    case "desktop-bridge":
+      console.log(JSON.stringify({ protocol: 1, version: JSON.parse(await fs.readFile(new URL("../package.json", import.meta.url), "utf8")).version }));
+      break;
     case "serve":
       await cmdServe(flags);
       break;
@@ -2035,7 +2309,7 @@ async function main(): Promise<void> {
       await cmdRepository(positional, flags);
       break;
     case "catalog":
-      await cmdCatalog(positional);
+      await cmdCatalog(positional, flags);
       break;
     case "lock":
       await cmdLock(positional, flags);
@@ -2048,6 +2322,9 @@ async function main(): Promise<void> {
       break;
     case "stop":
       await cmdStop(flags);
+      break;
+    case "public":
+      await cmdPublic(positional, flags);
       break;
     case "restart":
       await cmdRestart(flags);
@@ -2090,6 +2367,7 @@ function cliPerf(phase: string, started: number): void {
 }
 
 main().catch((err: unknown) => {
+  if (err instanceof QuickTunnelRateLimit) console.log(JSON.stringify({ code: "QUICK_TUNNEL_RATE_LIMITED" }));
   console.error(err instanceof Error ? err.stack ?? err.message : String(err));
   process.exitCode = 1;
 });

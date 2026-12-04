@@ -59,35 +59,33 @@ describe("Tauri isolated diagnostics data models", () => {
     expect(screen).toContain('runOwnedCliParity({ operation: "status" })');
     expect(screen).toContain('runOwnedCliParity({ operation: "health" })');
     expect(screen).toContain('runOwnedCliParity({ operation: "doctor" })');
-    expect(screen).toContain('runOwnedCliParity({ operation: "lock-list" })');
-    expect(screen).toContain('runOwnedCliParity({ operation: "reload" })');
+    expect(screen).not.toContain('runOwnedCliParity({ operation: "lock-list" })');
+    expect(screen).not.toContain('runOwnedCliParity({ operation: "reload" })');
     expect(screen).not.toContain('onRefreshPublic');
     expect(screen).not.toContain('runOwnedCliParity({ operation: "lock-release" })');
   });
 
-  it("separates automatic low-risk diagnostics from explicit and guarded reload", () => {
+  it("keeps reload in the connection dialog and scopes lock results to the selected project", () => {
     const screen = readFileSync("desktop/src/DiagnosticsScreen.tsx", "utf8");
-    expect(screen).toContain('const [reloadOpen, setReloadOpen] = useState(false)');
-    expect(screen).toContain('!owned?.running || ownedBusy || !reloadOpen');
-    expect(screen).toContain('if (busy || !native || !owned?.running');
-    expect(screen).toContain('role="dialog" aria-modal="true"');
-    expect(screen).toContain("구성 재로드");
-    expect(screen).toContain('(response as Record<string, unknown>).reloaded !== true');
-    expect(screen).toContain('setReloadResult("Tauri 전용 프로젝트·실행 환경 구성 재로드가 확인되었습니다.")');
-    // CLI lock list can clear stale records: not called on screen entry or every auto refresh.
-    const autoRange = screen.slice(screen.indexOf("// This screen is mounted"), screen.indexOf("  async function checkDoctor()"));
-    expect(autoRange).not.toContain('"lock-list"');
-    expect(screen).toContain("조회 시 만료되거나 종료된 잠금 기록을 CLI가 자동 정리할 수 있습니다.");
-    expect(screen).toContain("강제 잠금 해제·임의 PID 종료·인스턴스 파일 삭제");
+    const connections = readFileSync("desktop/src/ConnectionsSecurityScreen.tsx", "utf8");
+    const projects = readFileSync("desktop/src/ProjectsScreen.tsx", "utf8");
+    expect(connections).toContain('!owned?.running || runtimeBusy || !reloadDialog.current?.open');
+    expect(connections).toContain('<dialog ref={reloadDialog}');
+    expect(connections).toContain('runOwnedCliParity({ operation: "reload" })');
+    expect(connections).toContain('json.reloaded !== true');
+    expect(projects).toContain('runOwnedCliParity({ operation: "lock-list" })');
+    expect(projects).toContain('normalize(entry.projectRoot) === normalize(projectRoot)');
+    expect(screen).toContain("readOwnedPublicDiagnostics()");
   });
 
   it("uses responsive neutral layout, output bounds and safe lock overflow", () => {
     const css = readFileSync("desktop/src/diagnostics.css", "utf8");
-    expect(css).toContain("@container diag (max-width:980px)");
-    expect(css).toContain("scrollbar-color:#626262 #292929");
+    expect(css).toMatch(/\.diag-grid\{[^}]*grid-template-columns:minmax\(0,1fr\)/);
+    expect(css).toContain("scrollbar-color:light-dark(#858d99, #626262) light-dark(#edf0f3, #292929)");
     expect(css).toContain("max-height:350px");
     const screen = readFileSync("desktop/src/DiagnosticsScreen.tsx", "utf8");
-    expect(screen).toContain("visibleLocks.map");
+    expect(screen).toContain('className="diag-facts"');
+    expect(screen).not.toContain("<details");
     expect(screen).toContain("displayCliText");
     expect(screen).toContain('aria-pressed={logTab === "server"}');
   });

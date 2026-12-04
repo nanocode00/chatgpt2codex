@@ -17,11 +17,11 @@ describe("CLI is the execution authority; GUI is a thin adapter", () => {
   });
 
   it("the canonical CLI owns a combined catalog query and directory availability", () => {
-    expect(cli).toContain("async function cmdCatalog(positional: string[])");
+    expect(cli).toContain("async function cmdCatalog(positional: string[], flags:");
     expect(cli).toContain('case "catalog":');
-    expect(cli).toContain("repositoriesFile.repositories.map(async (repo)");
+    expect(cli).toContain("listRegisteredRepositories(configDir)");
     expect(catalogBridge).toContain("managed_cli::read_combined_catalog()");
-    expect(bridge).toContain('cli_command(&root, &["catalog", "list"]');
+    expect(bridge).toContain('cli_command(&root, &["catalog", "list", "--instance", INSTANCE]');
     expect(catalogBridge).not.toContain("native_repositories(");
     expect(catalogBridge).not.toContain("native_profiles(");
   });
@@ -41,7 +41,7 @@ describe("CLI is the execution authority; GUI is a thin adapter", () => {
       bridge.indexOf("#[tauri::command]", bridge.indexOf("pub(crate) fn stop_owned_for_complete_exit()")));
     expect(exit).toContain('["stop", "--instance", INSTANCE]');
     expect(exit).toContain("cli_stop_allows_exit(&result)");
-    expect(exit).not.toContain("record_if_any(");
+    expect(exit).toContain("if SHARED_CLI { record_if_any(&root)?; }");
     expect(exit).not.toContain("port_occupied(");
     expect(exit).not.toContain("thread::sleep(");
   });
@@ -54,7 +54,7 @@ describe("CLI is the execution authority; GUI is a thin adapter", () => {
     expect(app).toContain("refreshing.current = true");
     expect(app).toContain("onClick={() => { void refreshVisibleScreen(); }}");
     expect(app).not.toContain("checkRuntime(port)");
-    expect(app).toContain("void refreshOwnedStatus(); }, 10_000)");
+    expect(app).toContain("}, refreshSeconds * 1000);");
     expect(app).toContain("statusGeneration.current");
     expect(app).toContain('if (action === "status" && generation !== statusGeneration.current) return;');
     const screens = ["Dashboard", "ProjectsScreen", "ProfilesScreen", "JobsScreen", "ConnectionsSecurityScreen", "SettingsScreen"];

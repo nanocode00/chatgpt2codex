@@ -2,6 +2,8 @@ import { parseJobList, type JobListItem } from "./job-list";
 
 export type JobState = "active" | "paused" | "completed" | "blocked" | "canceled";
 export type JobFilter = "all" | "attention" | "history" | JobState;
+export const JOB_CONTROLS = ["pause", "resume", "block", "complete", "cancel"] as const;
+export type JobControl = typeof JOB_CONTROLS[number];
 export interface JobDetail {
   id: string;
   status: JobState;
@@ -12,6 +14,9 @@ export interface JobDetail {
   updatedAt: string | null;
   goalPreview: string | null;
   nextActions: string[];
+  manualNextActions?: string[];
+  availableActions?: JobControl[];
+  statusReason?: string;
 }
 export interface JobLogs {
   job: JobDetail;
@@ -51,6 +56,9 @@ export function parseJobDetail(raw: unknown, selectedId: string): JobDetail | nu
     maxTurns,
     updatedAt: bounded(o.updatedAt, 64),
     goalPreview: bounded(o.goalPreview, 1024),
+    ...(Array.isArray(o.availableActions) ? { availableActions: o.availableActions.filter((action): action is JobControl => JOB_CONTROLS.includes(action as JobControl)) } : {}),
+    ...(bounded(o.statusReason, 1000) ? { statusReason: bounded(o.statusReason, 1000)! } : {}),
+    ...(Array.isArray(o.manualNextActions) ? { manualNextActions: o.manualNextActions.filter((step): step is string => bounded(step, 300) !== null).slice(0, 8) } : {}),
     nextActions: next.filter((s): s is string => bounded(s, 300) !== null).slice(0, 8),
   };
 }
@@ -81,8 +89,9 @@ export function jobStatusText(status: string): string {
 }
 
 /** Don't offer a destructive state transition without a selected, validated job. */
-export function permittedJobAction(status: JobState, action: "resume" | "cancel"): boolean {
-  if (action === "resume") return status === "paused" || status === "blocked" || status === "canceled";
+export function permittedJobAction(status: JobState, action: JobControl): boolean {
+  if (action === "resume") return status === "paused" || status === "blocked";
+  if (action === "pause" || action === "block" || action === "complete") return status === "active";
   return status === "active" || status === "paused" || status === "blocked";
 }
 

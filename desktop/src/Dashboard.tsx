@@ -1,14 +1,14 @@
-import { useState } from "react";
-import {
-  Activity, ArrowRight, CircleAlert, ClipboardCopy, Cloud,
-  FolderCode, HardDrive, Layers, LockKeyhole, Play,
-  RotateCw, Settings2, Square, TerminalSquare
-} from "lucide-react";
-import type { CatalogInspection, ManagedAction, ManagedResult, PublicTunnelHealth } from "./runtime";
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { ArrowRight, CircleAlert, Cloud, FileText, FolderCode, Layers, Play, Square, TerminalSquare } from "lucide-react";
+import { runOwnedCliParity, type CatalogInspection, type ManagedAction, type ManagedResult, type PublicTunnelHealth } from "./runtime";
 import { publicView, runtimeView, startAction } from "./dashboard-state";
+import { parseJobList, type JobListItem } from "./job-list";
+import { isJobState, jobStatusText } from "./job-model";
+import type { ScreenRefreshHandle } from "./screen-refresh";
 import "./dashboard.css";
 
-type Destination = "projects" | "profiles" | "manage" | "cli" | "connections" | "diagnostics" | "settings";
+type Destination = "projects" | "profiles" | "connections" | "diagnostics" | "jobs";
+
 interface DashboardProps {
   native: boolean;
   owned: ManagedResult | null;
@@ -21,171 +21,118 @@ interface DashboardProps {
   catalogBusy: boolean;
   catalogError: string;
   onOwnedAction: (action: ManagedAction) => void;
-  onTogglePublic: (enable: boolean) => void;
-  onCopyPublic: () => void;
-  onNotify: (message: string, tone?: "info" | "error") => void;
   onNavigate: (to: Destination) => void;
 }
 
 const runtimeLabels = {
-  unsupported: { label: "Windows 앱에서 확인", detail: "Tauri 네이티브 앱에서 실행 상태를 확인할 수 있습니다." },
-  checking: { label: "상태 확인 중", detail: "Tauri 전용 CLI 응답을 기다리고 있습니다." },
-  unavailable: { label: "CLI 확인 필요", detail: "격리된 번들 런타임의 정상 설치 여부를 확인하세요." },
-  setup: { label: "초기 설정 필요", detail: "Owner Token을 준비한 뒤 MCP를 시작할 수 있습니다." },
-  stopped: { label: "MCP 중지됨", detail: "전용 서버가 꺼져 있습니다. 필요할 때 시작하세요." },
-  online: { label: "MCP 실행 중", detail: "Tauri 전용 MCP 서버를 관리하고 있습니다." }
-} as const;
+  unsupported: "Windows 앱에서 확인",
+  checking: "상태 확인 중",
+  unavailable: "상태 확인 필요",
+  setup: "초기 설정 필요",
+  stopped: "중지됨",
+  online: "실행 중"
+};
 
 const tunnelLabels = {
-  inactive: "외부 공개 안 함",
-  unchecked: "외부 상태 확인 중",
-  online: "외부 HTTPS 정상",
-  offline: "외부 연결 실패",
-  unavailable: "외부 확인 불가"
-} as const;
+  inactive: "공개 꺼짐",
+  unchecked: "확인 중",
+  online: "HTTPS 정상",
+  offline: "연결 실패",
+  unavailable: "확인 불가"
+};
 
-export function Dashboard({
-  native, owned, ownedBusy, ownedError, ownedPublicHealth,
-  ownedPublicChecking, publicPreferred, catalog, catalogBusy, catalogError,
-  onOwnedAction, onTogglePublic, onCopyPublic, onNotify, onNavigate
-}: DashboardProps) {
+export const Dashboard = forwardRef<ScreenRefreshHandle, DashboardProps>(function Dashboard({
+  native, owned, ownedBusy, ownedError, ownedPublicHealth, ownedPublicChecking,
+  publicPreferred, catalog, catalogBusy, catalogError, onOwnedAction, onNavigate
+}, ref) {
+  const [jobs, setJobs] = useState<JobListItem[] | null>(null);
+  const [jobsError, setJobsError] = useState(false);
+  const request = useRef<Promise<void> | null>(null);
+  const refresh = useCallback((): Promise<void> => {
+    if (!native) return Promise.resolve();
+    if (request.current) return request.current;
+    const task = (async () => {
+      try {
+        const result = await runOwnedCliParity({ operation: "job-list" });
+        const list = parseJobList(result.json);
+        if (!list) throw new Error("Invalid job list");
+        // The CLI returns jobs ordered by most recent update.
+        setJobs(list.slice(0, 3));
+        setJobsError(false);
+      } catch {
+        setJobsError(true);
+      }
+    })();
+    request.current = task;
+    void task.finally(() => { if (request.current === task) request.current = null; });
+    return task;
+  }, [native]);
+  useEffect(() => { void refresh(); }, [refresh]);
+  useImperativeHandle(ref, () => ({ refresh }), [refresh]);
+
   const runtimeState = runtimeView(native, owned);
-  const runtimeLabel = runtimeLabels[runtimeState];
-  const tunnelState = publicView(owned, ownedPublicHealth);
   const running = runtimeState === "online";
-  // Off: persisted choice for the next start. On: truthful live Cloudflare state.
-  const publicEnabled = running ? owned?.tunnelRunning === true : publicPreferred;
-  const readyToStart = native && !ownedBusy && owned?.available === true && owned.ready && !running;
-  const localEndpoint = "http://127.0.0.1:" + (owned?.port ?? 7979) + "/mcp";
-  const canCopyPublic = running && owned?.tunnelRunning === true && !!owned.publicConnector;
-  const hasProjects = catalog?.available === true;
-  const canToggle = native && !ownedBusy && owned?.available === true && owned.tunnelCapable;
-  const publicText = !running
-    ? publicPreferred ? "다음 시작 때 Quick Tunnel을 켭니다." : "다음 시작은 로컬 전용입니다."
-    : tunnelState === "online" ? "공개 HTTPS Health가 확인됐습니다. OAuth 인증은 별도입니다."
-    : tunnelState === "inactive" ? "MCP는 실행 중이며 외부에 공개하지 않았습니다."
-    : ownedPublicChecking ? "현재 공개 HTTPS 연결을 자동 확인 중입니다."
-    : ownedPublicHealth?.details || "외부 HTTPS 연결을 주기적으로 자동 확인합니다.";
-
-  async function copyLocal() {
-    try {
-      await navigator.clipboard.writeText(localEndpoint);
-      onNotify("로컬 MCP 주소를 복사했습니다.");
-    } catch {
-      onNotify("주소를 복사하지 못했습니다. 텍스트 필드에서 직접 복사하세요.", "error");
-    }
-  }
+  const publicState = publicView(owned, ownedPublicHealth);
+  const publicLabel = !owned || !owned.available ? "—" : owned.tunnelRunning && ownedPublicChecking
+    ? "확인 중" : !running && publicPreferred ? "다음 시작 시 공개" : tunnelLabels[publicState];
+  const issue = ownedError || (runtimeState === "unavailable" ? "MCP 서버 상태를 확인할 수 없습니다." : "");
+  const catalogStatus = catalogBusy ? "확인 중" : catalogError ? "조회 실패" : "—";
+  const cards = [
+    { title: "외부 연결", icon: Cloud, value: publicLabel, destination: "connections" },
+    { title: "프로젝트", icon: FolderCode, value: catalog?.available ? catalog.projects.length + "개" : catalogStatus, destination: "projects" },
+    { title: "실행 환경", icon: Layers, value: catalog?.available
+      ? catalog.profiles.reduce((count, profile) => count + Number(profile.python) + Number(profile.docker), 0) + "개" : catalogStatus,
+      destination: "profiles" },
+  ] as const;
 
   return <div className="dashboard-root">
-    <header className="dash-top screen-heading">
-      <div>
-        <h1>대시보드</h1>
-        <p>MCP 연결과 프로젝트 상태를 한눈에 확인합니다.</p>
-      </div>
-    </header>
-
+    <header className="screen-heading"><h1>대시보드</h1></header>
     <section className="dash-runtime" aria-labelledby="dash-runtime-title">
       <div className="dash-runtime-head">
-        <div className="dash-runtime-icon"><TerminalSquare size={22}/></div>
+        <span className="dash-runtime-icon"><TerminalSquare size={22}/></span>
         <div className="dash-runtime-name">
-          <p>Tauri 전용 런타임</p>
-          <h2 id="dash-runtime-title">ChatGPT To Codex MCP</h2>
-          <span>tauri-preview-v1 · 127.0.0.1:{owned?.port ?? 7979}</span>
+          <h2 id="dash-runtime-title">MCP 서버</h2>
+          <span className={"dash-state dash-state-" + runtimeState} role="status">
+            <span className="dash-led"/>{ownedBusy ? "처리 중" : runtimeLabels[runtimeState]}
+          </span>
         </div>
-        <span className={"dash-state dash-state-" + runtimeState} role="status">
-          <span className="dash-led" />{runtimeLabel.label}
-        </span>
-      </div>
-      <p className="dash-runtime-desc">{owned?.details || runtimeLabel.detail}</p>
-      {ownedError && <div className="dash-error" role="alert"><CircleAlert size={17}/>{ownedError}</div>}
-      <div className="dash-actions">
         {runtimeState === "setup" && <button type="button" className="dash-primary"
-          onClick={() => onNavigate("manage")}><LockKeyhole size={16}/> 초기 설정</button>}
-        {(runtimeState === "stopped" || runtimeState === "online") && <>
-          {running ?
-            <button type="button" className="dash-primary" disabled={ownedBusy}
-              onClick={() => onOwnedAction("stop")}><Square size={16}/> MCP 중지</button> :
-            <button type="button" className="dash-primary" disabled={!readyToStart || (publicPreferred && !owned?.tunnelCapable)}
-              onClick={() => onOwnedAction(startAction(publicPreferred))}><Play size={16}/> MCP 시작</button>
-          }
-          {running && <button type="button" className="dash-secondary" disabled={ownedBusy}
-            onClick={() => onOwnedAction("restart")}><RotateCw size={16}/> MCP 재시작</button>}
-        </>}
-        <button type="button" className="dash-text-button" onClick={() => onNavigate("manage")}>
-          상세 관리 <ArrowRight size={15}/>
-        </button>
+          onClick={() => onNavigate("connections")}>연결 설정 <ArrowRight size={15}/></button>}
+        {(runtimeState === "stopped" || running) && <button type="button" className="dash-primary"
+          disabled={ownedBusy || (!running && publicPreferred && !owned?.tunnelCapable)}
+          onClick={() => onOwnedAction(running ? "stop" : startAction(publicPreferred))}>
+          {running ? <Square size={15}/> : <Play size={15}/>} {running ? "중지" : "시작"}
+        </button>}
       </div>
+      {issue && <div className="dash-error" role="alert">
+        <CircleAlert size={17}/><span>{issue}</span>
+        <button type="button" className="dash-card-button" onClick={() => onNavigate("diagnostics")}>진단·로그 <ArrowRight size={14}/></button>
+      </div>}
     </section>
 
     <div className="dash-status-grid">
-      <section className="dash-summary dash-summary-external" aria-labelledby="dash-public-title">
-        <div className="dash-summary-heading"><Cloud size={17}/><h2 id="dash-public-title">외부 연결 · Cloudflare</h2></div>
-        <div className="dash-public-switch-row">
-          <div className="dash-public-visual">
-            <strong className={"dash-summary-value dash-public-" + tunnelState}>
-              {running ? tunnelLabels[tunnelState] : publicEnabled ? "다음 실행에 공개" : "공개 꺼짐"}
-            </strong>
-            <span className="dash-public-caption">{running && publicEnabled ? "공개 설정 적용됨" : running ? "MCP 로컬 전용" : "다음 실행 시 적용할 설정"}</span>
-          </div>
-          <button type="button" className={"dash-switch " + (publicEnabled ? "is-on" : "")}
-            role="switch" aria-checked={publicEnabled} aria-label="Cloudflare 외부 연결"
-            title={running ? "실행 중 전환은 터널과 OAuth 갱신 기능 구현 후 지원합니다." : "다음 MCP 시작 시 적용"}
-            disabled={!canToggle} onClick={() => onTogglePublic(!publicEnabled)}>
-            <span/>
-          </button>
-        </div>
-        <p>{publicText}</p>
-        {canCopyPublic && <div className="dash-endpoint dash-public-endpoint">
-          <input value={owned.publicConnector ?? ""} readOnly aria-label="Tauri 전용 공개 MCP URL"/>
-          <button type="button" onClick={onCopyPublic} aria-label="공개 MCP URL 복사"><ClipboardCopy size={16}/></button>
-        </div>}
-        <div className="dash-inline-actions">
-          <button type="button" className="dash-card-button" onClick={() => onNavigate("connections")}>
-            연결 상세 <ArrowRight size={15}/>
-          </button>
-        </div>
-        {running && publicEnabled && <div className="dash-auto-check" role="status">
-          <span className={"dash-led " + (tunnelState === "online" ? "checked" : "")}/>
-          {ownedPublicChecking ? "자동 확인 중" : "자동 상태 확인 · 약 30초 간격"}
-        </div>}
-      </section>
-      <section className="dash-summary" aria-labelledby="dash-project-title">
-        <div className="dash-summary-heading"><FolderCode size={17}/><h2 id="dash-project-title">등록된 프로젝트</h2></div>
-        <strong className="dash-summary-value">{hasProjects ? catalog.projects.length + "개" : "—"}</strong>
-        {(catalogError || catalogBusy || !hasProjects) && <p>{catalogError || (catalogBusy ? "프로젝트 목록 확인 중..." : "프로젝트 목록 확인 실패")}</p>}
-        <button type="button" className="dash-card-button" onClick={() => onNavigate("projects")}>
-          프로젝트 관리 <ArrowRight size={15}/>
-        </button>
-      </section>
-      <section className="dash-summary" aria-labelledby="dash-profile-title">
-        <div className="dash-summary-heading"><Layers size={17}/><h2 id="dash-profile-title">실행 환경</h2></div>
-        <strong className="dash-summary-value">{hasProjects ? catalog.profiles.reduce((count, profile) => count + Number(profile.python) + Number(profile.docker), 0) + "개" : "—"}</strong>
-        {!hasProjects && <p>프로필을 확인할 수 없습니다.</p>}
-        <button type="button" className="dash-card-button" onClick={() => onNavigate("profiles")}>
-          프로필 확인 <ArrowRight size={15}/>
-        </button>
-      </section>
+      {cards.map(({ title, icon: Icon, value, destination }) => <button key={destination}
+        type="button" className="dash-summary" onClick={() => onNavigate(destination)}>
+        <span className="dash-summary-heading"><Icon size={17}/>{title}<ArrowRight size={15}/></span>
+        <strong className="dash-summary-value">{value}</strong>
+      </button>)}
     </div>
 
-    <div className="dash-bottom-grid">
-      <section className="dash-panel" aria-labelledby="dash-local-title">
-        <div className="dash-panel-title"><HardDrive size={18}/><h2 id="dash-local-title">로컬 연결</h2></div>
-        <p>같은 컴퓨터에서만 접근하는 주소입니다. 공개 URL은 위 외부 연결 카드에서 관리합니다.</p>
-        <div className="dash-endpoint">
-          <input value={localEndpoint} readOnly aria-label="Tauri 전용 로컬 MCP 주소"/>
-          <button type="button" onClick={() => { void copyLocal(); }} aria-label="로컬 MCP 주소 복사">
-            <ClipboardCopy size={16}/>
-          </button>
-        </div>
-      </section>
-      <section className="dash-panel" aria-labelledby="dash-next-title">
-        <div className="dash-panel-title"><Activity size={18}/><h2 id="dash-next-title">빠른 작업</h2></div>
-        <div className="dash-shortcuts">
-          <button type="button" onClick={() => onNavigate("diagnostics")}><Activity size={16}/> 진단·로그 <ArrowRight size={14}/></button>
-          <button type="button" onClick={() => onNavigate("settings")}><Settings2 size={16}/> 앱 설정 <ArrowRight size={14}/></button>
-          <button type="button" onClick={() => onNavigate("projects")}><FolderCode size={16}/> 프로젝트 관리 <ArrowRight size={14}/></button>
-        </div>
-      </section>
-    </div>
+    <section className="dash-panel" aria-labelledby="dash-jobs-title">
+      <div className="dash-jobs-head">
+        <h2 id="dash-jobs-title">최근 작업</h2>
+        <button type="button" className="dash-card-button" onClick={() => onNavigate("jobs")}>작업 모두 보기 <ArrowRight size={15}/></button>
+      </div>
+      {jobsError && <p className="dash-jobs-empty" role="status">작업 목록을 확인하지 못했습니다.</p>}
+      {!jobsError && !jobs?.length && <p className="dash-jobs-empty">
+        {!native ? "Windows 앱에서 확인할 수 있습니다." : jobs ? "아직 작업이 없습니다." : "작업 확인 중…"}
+      </p>}
+      {!!jobs?.length && <ul className="dash-job-list">
+        {jobs.map(job => <li key={job.id}>
+          <FileText size={16}/><strong>{job.goalPreview || job.id}</strong>
+          <span>{isJobState(job.status) ? jobStatusText(job.status) : "상태 미확인"}</span>
+        </li>)}
+      </ul>}
+    </section>
   </div>;
-}
+});

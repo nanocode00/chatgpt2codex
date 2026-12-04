@@ -87,7 +87,7 @@ const ACTION_ROUTES: ActionRoute[] = [
     tool: "workspace_list_projects",
     operationId: "workspace_list_projects",
     summary: "List local workspace projects",
-    description: "List projects registered under the local chatgpt2codex workspace.",
+    description: "List registered projects, unregistered projects discovered in the workspace index, or both.",
     schema: "WorkspaceListProjectsInput",
   },
   {
@@ -617,8 +617,41 @@ async function callDedicatedAction(
 
   if (route.tool === "goal_workflow") {
     const mode = input.mode;
+    if (mode === "inspect" || mode === "record") {
+      const keys = mode === "inspect" ? ["view", "loopId", "limit"] : ["loopId", "result"];
+      if (Object.keys(input).some(key => key !== "mode" && !keys.includes(key))) {
+        return invalidActionInput(route.tool, `unexpected properties for mode=${mode}`);
+      }
+      const forwarded = Object.fromEntries(keys.map(key => [key, input[key]]));
+      return callRegisteredTool(ctx, mode === "inspect" ? "job_inspect" : "job_record", forwarded);
+    }
+    if (mode === "next") {
+      const allowed = new Set(["mode", "loopId", "steps"]);
+      if (Object.keys(input).some(key => !allowed.has(key))) {
+        return invalidActionInput(route.tool, "unexpected properties for mode=next");
+      }
+      return callRegisteredTool(ctx, "job_next", { loopId: input.loopId, steps: input.steps });
+    }
+    if (mode === "create") {
+      const allowed = new Set(["mode", "goal", "projectId", "maxTurns"]);
+      if (Object.keys(input).some(key => !allowed.has(key))) {
+        return invalidActionInput(route.tool, "unexpected properties for mode=create");
+      }
+      return callRegisteredTool(ctx, "job_create", {
+        goal: input.goal, projectId: input.projectId, maxTurns: input.maxTurns,
+      });
+    }
+    if (mode === "transition") {
+      const allowed = new Set(["mode", "loopId", "action", "reason"]);
+      if (Object.keys(input).some(key => !allowed.has(key))) {
+        return invalidActionInput(route.tool, "unexpected properties for mode=transition");
+      }
+      return callRegisteredTool(ctx, "job_transition", {
+        loopId: input.loopId, action: input.action, reason: input.reason,
+      });
+    }
     if (mode !== "intake" && mode !== "loop" && mode !== "resume") {
-      return invalidActionInput(route.tool, "mode must be intake, loop, or resume");
+      return invalidActionInput(route.tool, "mode must be intake, loop, resume, create, transition, or next");
     }
     const allowedKeys = mode === "intake"
       ? new Set(["mode", "goal", "projectId", "workMode", "urgency"])
@@ -944,7 +977,7 @@ function openApiSpec(publicOrigin: string): Record<string, unknown> {
           additionalProperties: false,
           required: ["mode"],
           properties: {
-            mode: { type: "string", enum: ["intake", "loop", "resume"] },
+            mode: { type: "string", enum: ["intake", "loop", "resume", "transition", "create", "next", "inspect", "record"] },
             goal: { type: "string" },
             projectId: { type: "string" },
             workMode: { type: "string", enum: ["implement", "research", "debug", "review", "plan"] },
@@ -953,6 +986,12 @@ function openApiSpec(publicOrigin: string): Record<string, unknown> {
             maxTurns: { type: "integer", minimum: 1, maximum: 50 },
             lastResult: { type: "string" },
             jobStatus: { type: "string", enum: ["active", "completed", "blocked"] },
+            action: { type: "string", enum: ["pause", "resume", "block", "complete", "cancel"] },
+            reason: { type: "string", maxLength: 1000 },
+            view: { type: "string", enum: ["list", "status", "logs"] },
+            limit: { type: "integer", minimum: 1, maximum: 50 },
+            result: { type: "string", maxLength: 1000 },
+            steps: { type: "array", maxItems: 8, items: { type: "string", maxLength: 300 } },
           },
         },
         RepoInspectInput: {
@@ -968,6 +1007,7 @@ function openApiSpec(publicOrigin: string): Record<string, unknown> {
           type: "object",
           additionalProperties: false,
           properties: {
+            view: { type: "string", enum: ["registered", "discovered", "all"], default: "registered" },
             query: { type: "string" },
             includeDirty: { type: "boolean" },
             includeRecent: { type: "boolean" },

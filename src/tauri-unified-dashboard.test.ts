@@ -20,12 +20,12 @@ const checked: PublicTunnelHealth = {
 };
 
 describe("first unified dashboard: owned runtime only", () => {
-  it("switches card columns by usable dashboard width instead of the window viewport", () => {
+  it("keeps the three summary cards in one row with stable spacing", () => {
     const css = readFileSync("desktop/src/dashboard.css", "utf8");
     expect(css).toContain("container-name:dashboard");
     expect(css).toContain("container-type:inline-size");
-    expect(css).toContain("@container dashboard (max-width:900px)");
-    expect(css).toContain("@container dashboard (max-width:620px)");
+    expect(css).toContain("grid-template-columns:repeat(3,minmax(0,1fr))");
+    expect(css).not.toMatch(/@container dashboard[^{]*\{[^}]*\.dash-summary\{[^}]*padding/);
     expect(css).toContain("word-break:keep-all");
     expect(css).not.toMatch(/@media\(max-width:1050px\)\{\.dash-status-grid/);
   });

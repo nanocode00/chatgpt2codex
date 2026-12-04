@@ -1,5 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 
+export function updateTrayMcpMenu(running: boolean, canStart: boolean, busy: boolean, publicStart: boolean) {
+  return invoke<void>("update_tray_mcp_menu", { running, canStart, busy, publicStart });
+}
+
 export interface PreviewStartupInspection {
   supported: boolean;
   enabled: boolean;
@@ -79,6 +83,7 @@ export interface CatalogInspection {
   available: boolean;
   projects: CatalogRepository[];
   profiles: CatalogProfile[];
+  defaultProjectId?: string | null;
   details: string;
 }
 /** Read-only. Lists use the app-owned, hash-verified CLI. */
@@ -95,6 +100,20 @@ export async function unregisterOwnedRepository(id: string): Promise<void> {
   if (!isNativeApp()) throw new Error("Windows Tauri 앱에서만 프로젝트 등록을 해제할 수 있습니다.");
   await invoke<void>("unregister_owned_repository", { id });
 }
+
+export async function registerOwnedDiscoveredRepository(id: string): Promise<void> {
+  await invoke<void>("register_owned_discovered_repository", { id });
+}
+
+export interface ConfigImportPreview {
+  serial: number;
+  changes: Array<{ group: "setting" | "python" | "docker" | "repository"; name: string; action: "add" | "replace" }>;
+}
+
+export const exportOwnedConfig = () => invoke<boolean>("export_owned_config");
+export const previewOwnedConfigImport = () => invoke<ConfigImportPreview | null>("preview_owned_config_import");
+export const applyOwnedConfigImport = (serial: number) => invoke<void>("apply_owned_config_import", { serial });
+export const cancelOwnedConfigImport = (serial: number) => invoke<void>("cancel_owned_config_import", { serial });
 
 /** Native OS-picked folder preview. Its serial is a one-shot registration token;
  * registration never takes a path supplied by the frontend. */
@@ -125,7 +144,7 @@ export async function inspectOwnedPublicTunnelHealth(): Promise<PublicTunnelHeal
   return invoke<PublicTunnelHealth>("inspect_owned_public_tunnel_health");
 }
 
-export type ManagedAction = "status" | "prepare" | "rotate-token" | "start" | "start-public" | "stop" | "restart";
+export type ManagedAction = "status" | "prepare" | "rotate-token" | "start" | "start-public" | "public-on" | "public-off" | "stop" | "restart";
 export interface ManagedResult {
   available: boolean;
   ready: boolean;
@@ -135,6 +154,7 @@ export interface ManagedResult {
   publicConnector?: string;
   instance: string;
   port: number;
+  configuredPort?: number;
   details: string;
   oneTimeOwnerToken?: string;
   tokenCopyAvailable?: boolean;
@@ -173,8 +193,9 @@ export type OwnedCliParityOperation =
   | "profile-remove-python" | "profile-remove-docker" | "profile-remove-all"
   | "config-show" | "config-export" | "config-set" | "config-unset"
   | "reload" | "status" | "health" | "doctor" | "logs-server" | "logs-tunnel"
-  | "repository-show" | "secret-list" | "lock-list" | "job-list"
-  | "job-status" | "job-logs" | "job-resume" | "job-cancel"
+  | "repository-show" | "repository-discover" | "secret-list" | "lock-list" | "job-list" | "job-create" | "job-next" | "job-record"
+  | "repository-default-set" | "repository-default-clear"
+  | "job-status" | "job-logs" | "job-pause" | "job-resume" | "job-block" | "job-complete" | "job-cancel"
   | "control-list" | "control-auto-status";
 
 export interface OwnedCliParityRequest {
@@ -220,7 +241,22 @@ export async function checkOwnedCliConsole(input: string): Promise<CliConsoleChe
 }
 
 /** Runs only the CLI grammar validated by the native parser; never a shell. */
-export async function runOwnedCliConsole(input: string, confirmed: boolean): Promise<OwnedCliParityResponse> {
+export async function runOwnedCliConsole(input: string, confirmed: boolean, secret?: string): Promise<OwnedCliParityResponse> {
   if (!isNativeApp()) throw new Error("CLI 명령은 Windows Tauri 앱에서만 실행할 수 있습니다.");
-  return invoke<OwnedCliParityResponse>("run_owned_cli_console", { input, confirmed });
+  return invoke<OwnedCliParityResponse>("run_owned_cli_console", { input, confirmed, secret });
+}
+
+export async function pickPythonExecutable(): Promise<string | null> {
+  return invoke<string | null>("pick_python_executable");
+}
+
+export function readOwnedPublicDiagnostics(): Promise<string> {
+  return invoke<string>("read_owned_public_diagnostics");
+}
+
+export function inspectOwnedNamedTunnel(): Promise<string | null> {
+  return invoke<string | null>("inspect_owned_named_tunnel");
+}
+export function setOwnedNamedTunnel(hostname: string | null, token: string | null): Promise<string | null> {
+  return invoke<string | null>("set_owned_named_tunnel", { hostname, token });
 }

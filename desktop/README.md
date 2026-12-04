@@ -326,3 +326,34 @@ audited operation; unsupported commands, other instances, shell operators,
 secret edits, and high-risk process/lock operations are rejected. Port
 changes remain in Settings. See
 [CLI console Windows review](../docs/TAURI_CLI_CONSOLE_WINDOWS_REVIEW.md).
+
+## Development CLI diagnostics (Windows)
+
+Set `$env:C2C_CLI_DIAGNOSTICS='1'` before `npm run desktop:tauri:dev`
+from the repository root. Debug builds emit `[c2c cli]` records to stderr
+with a fixed command category, exit code, elapsed milliseconds and error
+category. Release builds never enable this diagnostic output. Unset the
+variable with `Remove-Item Env:C2C_CLI_DIAGNOSTICS` when finished.
+
+The child retains the existing environment allowlist. Diagnostics retain
+at most 64 KiB of stderr in memory and emit only fixed classifications
+(currently `node-eisdir-lstat`, `empty`, or `unclassified`). Raw stderr,
+stdout, arguments, credentials and paths are never printed or sent to UI.
+
+Windows Rust canonicalization produces verbatim paths (`\\?\`), which the
+bundled Node entrypoint loader can reject with `EISDIR` during `lstat`.
+The bridge converts only the verified CLI argument to standard drive/UNC
+spelling and checks that it canonicalizes back to the verified file. Bundle
+hashes, file locks, process ownership checks and isolation remain required.
+
+For a read-only reproduction through `payload_for`, `owner_configured` and
+the actual `status` implementation, build the development runtime bundle,
+set `C2C_TEST_LOCALAPPDATA` explicitly to the preview appdata parent, then run:
+
+```powershell
+cargo test --manifest-path desktop/src-tauri/Cargo.toml development_bundle_status_path -- --ignored --nocapture
+```
+
+This opt-in test queries the isolated preview only; it never prepares,
+starts, stops, rotates credentials or removes state. It does not drive the
+WebView IPC layer.

@@ -2,18 +2,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const INSTANCE: &str = "tauri-preview-v1";
+pub(crate) const SHARED_CLI: bool = cfg!(feature = "shared-cli");
+pub(crate) const INSTANCE: &str = if SHARED_CLI { "default" } else { "tauri-preview-v1" };
+const PREVIEW_INSTANCE: &str = "tauri-preview-v1";
 const DEFAULT_PORT: u16 = 7979;
-// An earlier Tauri-owned process can still have this port until restarted.
-const PREVIOUS_PORT: u16 = 18797;
 const MANIFEST_KIND: &str = "c2c-tauri-isolated-owned-cli-v1";
 const MAX_OUTPUT: usize = 128 * 1024;
 static MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -62,6 +63,7 @@ pub struct ManagedResult {
     pub running: bool,
     pub instance: &'static str,
     pub port: u16,
+    pub configured_port: u16,
     pub details: String,
     pub tunnel_capable: bool,
     pub tunnel_running: bool,
@@ -89,6 +91,32 @@ fn port_file(root: &Payload) -> PathBuf {
 }
 
 fn configured_port(root: &Payload) -> Result<u16, String> {
+    if SHARED_CLI {
+        let config = cli_command(root, &["config", "show", "--instance", INSTANCE], Duration::from_secs(10))?;
+        return Ok(config["effective"]["port"].as_u64().and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0).unwrap_or(DEFAULT_PORT));
+    }
+    let shared_file = root.home.join(".config").join("chatgpt2codex").join("config.json");
+    match fs::read(&shared_file) {
+        Ok(bytes) => {
+            let config: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "공통 서버 설정의 형식이 올바르지 않습니다.")?;
+            if config["version"] != 1 {
+                return Err("공통 서버 설정 버전을 확인할 수 없습니다.".into());
+            }
+            let port = config["instances"][INSTANCE].get("port")
+                .or_else(|| config["defaults"].get("port"));
+            if let Some(port) = port {
+                return port.as_u64().and_then(|value| u16::try_from(value).ok())
+                    .filter(|value| *value != 0)
+                    .ok_or_else(|| "공통 서버 포트는 1~65535 범위여야 합니다.".into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("공통 서버 설정을 읽지 못했습니다.".into()),
+    }
+    // Keep reading the previous desktop setting until a port is saved in
+    // the CLI catalog. Existing installations retain their selected port.
     let file = port_file(root);
     match fs::symlink_metadata(&file) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(DEFAULT_PORT),
@@ -109,17 +137,14 @@ fn configured_port(root: &Payload) -> Result<u16, String> {
 
 fn persist_port(root: &Payload, port: u16) -> Result<(), String> {
     if port == 0 { return Err("서버 포트는 1~65535 범위여야 합니다.".into()); }
-    let file = port_file(root);
-    if fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err("서버 포트 설정 경로가 심볼릭 링크여서 저장하지 않습니다.".into());
-    }
-    fs::write(file, port.to_string())
-        .map_err(|_| "서버 포트 설정을 저장하지 못했습니다.".into())
+    cli_command(root, &["config", "set", "port", &port.to_string(), "--instance", INSTANCE],
+        Duration::from_secs(10))?;
+    Ok(())
 }
 
 fn response(available: bool, ready: bool, running: bool, details: impl Into<String>) -> ManagedResult {
     ManagedResult {
-        available, ready, running, instance: INSTANCE, port: DEFAULT_PORT,
+        available, ready, running, instance: INSTANCE, port: DEFAULT_PORT, configured_port: DEFAULT_PORT,
         details: details.into(), one_time_owner_token: None,
         tunnel_capable: false, tunnel_running: false, token_copy_available: false, public_connector: None,
     }
@@ -147,7 +172,7 @@ fn verify_manifest(root: &Path) -> Result<(PathBuf, PathBuf, Option<PathBuf>), S
         .map_err(|_| "번들 CLI 매니페스트를 읽을 수 없습니다.")?;
     let quick_ready = manifest.tunnel == "quick-ready";
     if manifest.version != 1 || manifest.kind != MANIFEST_KIND ||
-        manifest.instance != INSTANCE ||
+        manifest.instance != PREVIEW_INSTANCE ||
         (manifest.tunnel != "none" && !quick_ready) ||
         (!quick_ready && manifest.cloudflared_sha256.is_some()) {
         return Err("검증되지 않은 번들 CLI 매니페스트입니다.".into());
@@ -289,10 +314,56 @@ fn payload_for(executable_dir: &Path, local_appdata: &Path) -> Result<Payload, S
     Ok(Payload { node, cli, home, workspace, cloudflared })
 }
 
+pub(crate) fn runtime_home() -> Result<PathBuf, String> {
+    if SHARED_CLI {
+        return std::env::var_os("USERPROFILE").filter(|home| Path::new(home).is_absolute())
+            .map(PathBuf::from).ok_or_else(|| "Windows 사용자 폴더를 확인할 수 없습니다.".into());
+    }
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA를 확인할 수 없습니다.")?;
+    Ok(PathBuf::from(local).join("ChatGPTToCodex-Tauri-Preview").join("isolated-home"))
+}
+
+fn config_home(root: &Payload) -> PathBuf {
+    if SHARED_CLI {
+        if let Ok(value) = std::env::var("XDG_CONFIG_HOME") {
+            if !value.trim().is_empty() {
+                return PathBuf::from(value.trim());
+            }
+        }
+    }
+    root.home.join(".config")
+}
+
+fn shared_payload() -> Result<Payload, String> {
+    let (node, cli) = crate::cli_health::installed_windows_cli()
+        .ok_or("설치된 C2C CLI를 찾지 못했습니다. Windows용 C2C CLI를 설치하세요.")?;
+    let cloudflared = node.with_file_name("cloudflared.exe").canonicalize().ok().filter(|path| path.is_file());
+    let canon = |path: PathBuf| path.canonicalize().map_err(|_| "설치된 C2C CLI 경로를 확인할 수 없습니다.".to_string());
+    let home = runtime_home()?;
+    let root = Payload {
+        node: canon(node)?, cli: canon(cli)?, workspace: home.clone(), home, cloudflared,
+    };
+    let protocol = cli_command(&root, &["desktop-bridge"], Duration::from_secs(10)).unwrap_or(serde_json::Value::Null);
+    validate_shared_cli_version(&protocol)?;
+    Ok(root)
+}
+
+fn validate_shared_cli_version(protocol: &serde_json::Value) -> Result<(), String> {
+    let expected = env!("C2C_CLI_VERSION");
+    if protocol["protocol"] == 1 && protocol["version"] == expected {
+        return Ok(());
+    }
+    let installed = protocol["version"].as_str().filter(|value|
+        value.len() <= 40 && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-+".contains(&byte)))
+        .unwrap_or("확인 불가");
+    Err(format!("CLI 버전: {installed} · 필요 버전: {expected}. 저장소에서 scripts\\Install-C2CCli.ps1 -Update를 실행하세요."))
+}
+
 fn payload() -> Result<Payload, String> {
     if !cfg!(target_os = "windows") {
         return Err("Tauri CLI 관리는 현재 Windows 전용입니다.".into());
     }
+    if SHARED_CLI { return shared_payload(); }
     let exe = std::env::current_exe().map_err(|_| "Tauri 실행 위치를 찾지 못했습니다.")?;
     let directory = exe.parent().ok_or("프리뷰 EXE 경로가 유효하지 않습니다.")?;
     let local = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA를 확인할 수 없습니다.")?;
@@ -300,7 +371,11 @@ fn payload() -> Result<Payload, String> {
 }
 
 fn state_record(root: &Payload) -> PathBuf {
-    root.home.join(".local").join("share").join("chatgpt2codex")
+    instance_record_path(&root.home)
+}
+
+fn instance_record_path(home: &Path) -> PathBuf {
+    home.join(".local").join("share").join("chatgpt2codex")
         .join("runtime").join(format!("{INSTANCE}.json"))
 }
 
@@ -310,6 +385,14 @@ fn expected_record(root: &Payload, record: &serde_json::Value) -> bool {
     let expected_cli = fs::canonicalize(&root.cli).ok();
     let observed_cli = record["entrypoint"].as_str()
         .and_then(|s| fs::canonicalize(s).ok());
+    if SHARED_CLI {
+        // The shared CLI verifies PID identity and tunnel ownership before
+        // mutating the default instance, including when it was started in a terminal.
+        return expected_cli.is_some() && expected_cli == observed_cli && record["name"] == INSTANCE
+            && record["port"].as_u64().is_some_and(|port| (1..=65535).contains(&port))
+            && record["host"] == "127.0.0.1"
+            && matches!(record["tunnelMode"].as_str(), Some("none" | "cloudflare"));
+    }
     // A pre-F5-C3 owned runtime may still be running in a user-selected
     // project. Accept that *existing* exact root for a guarded stop, while
     // all newly started preview servers use only the fixed owned workspace.
@@ -327,15 +410,16 @@ fn expected_record(root: &Payload, record: &serde_json::Value) -> bool {
                 .and_then(|(_, path)| fs::canonicalize(path).ok()).as_ref() == Some(observed)
     });
     let active_port = record["port"].as_u64().and_then(|n| u16::try_from(n).ok()).unwrap_or(0);
-    let expected_port = configured_port(root).ok();
-    let port_owned = active_port != 0 && (Some(active_port) == expected_port || active_port == PREVIOUS_PORT);
+    // The listener port may differ from the next start preference. CLI
+    // operations still verify the actual process against this runtime record.
     let no_tunnel = record["tunnelMode"] == "none" &&
         record["tunnelPid"].is_null() &&
         record["publicUrl"] == format!("http://127.0.0.1:{active_port}");
     let quick_tunnel = root.cloudflared.is_some() && record["tunnelMode"] == "cloudflare" &&
         record["tunnelPid"].as_u64().is_some_and(|pid| pid > 0) &&
         record["publicUrl"].as_str().is_some_and(|origin| {
-            crate::public_health::quick_tunnel_health_url(&format!("{origin}/mcp")).is_some()
+            crate::public_health::quick_tunnel_health_url(&format!("{origin}/mcp")).is_some() ||
+            configured_named_hostname(root).ok().flatten().is_some_and(|host| origin == format!("https://{host}"))
         }) &&
         record["tunnelLogPath"].as_str().is_some_and(|log| {
             let expected = root.home.join(".local").join("share").join("chatgpt2codex")
@@ -345,7 +429,7 @@ fn expected_record(root: &Payload, record: &serde_json::Value) -> bool {
         });
     expected_cli.is_some() && expected_cli == observed_cli &&
         workspace_owned &&
-        record["name"] == INSTANCE && port_owned &&
+        record["name"] == INSTANCE && active_port != 0 &&
         record["host"] == "127.0.0.1" && (no_tunnel || quick_tunnel)
 }
 
@@ -360,12 +444,14 @@ fn record_if_any(root: &Payload) -> Result<Option<serde_json::Value>, String> {
                 // Never accept that partial record as authority to stop, rotate
                 // or control a process: merely provide actionable diagnostics.
                 if v["name"] == INSTANCE &&
-                    (v["port"].as_u64() == Some(u64::from(configured_port(root)?)) ||
-                     v["port"].as_u64() == Some(u64::from(PREVIOUS_PORT))) &&
                     v.get("tunnelMode").is_none() {
                     return Err("전용 MCP 시작 기록이 미완성입니다(tunnelMode 누락). 인스턴스 PID, 로컬 Health, Cloudflare 프로세스를 확인하세요. 안전한 소유권 확인 전 기록을 수정·삭제하거나 프로세스를 종료하지 않습니다.".into());
                 }
-                return Err("인스턴스 기록이 Tauri 소유로 확인되지 않아 조작을 거부했습니다.".into());
+                return Err(if SHARED_CLI {
+                    "현재 서버가 설치된 C2C CLI의 인스턴스로 확인되지 않았습니다."
+                } else {
+                    "인스턴스 기록이 Tauri 소유로 확인되지 않아 조작을 거부했습니다."
+                }.into());
             }
             Ok(Some(v))
         }
@@ -374,10 +460,92 @@ fn record_if_any(root: &Payload) -> Result<Option<serde_json::Value>, String> {
     }
 }
 
+// Keep canonical paths for integrity/ownership checks. Node's Windows entry
+// loader can fail with EISDIR/lstat on Rust's verbatim (\\?\) argv spelling.
+// Convert only the already verified entrypoint at the process boundary.
+fn node_entrypoint(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        use std::path::Prefix;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        match prefix.kind() {
+            Prefix::VerbatimDisk(_) => {
+                return PathBuf::from(std::ffi::OsString::from_wide(&wide[4..]));
+            }
+            Prefix::VerbatimUNC(_, _) => {
+                let mut unc = vec![b'\\' as u16, b'\\' as u16];
+                unc.extend_from_slice(&wide[8..]);
+                return PathBuf::from(std::ffi::OsString::from_wide(&unc));
+            }
+            _ => {}
+        }
+    }
+    path.to_path_buf()
+}
+
+fn stderr_category(bytes: &[u8]) -> &'static str {
+    if bytes.is_empty() { return "empty"; }
+    let text = String::from_utf8_lossy(bytes);
+    if text.contains("Error: EISDIR:") && text.contains("lstat") {
+        "node-eisdir-lstat"
+    } else {
+        "unclassified"
+    }
+}
+
+struct CliDiagnostic {
+    enabled: bool,
+    command: &'static str,
+    started: Instant,
+    exit: Option<i32>,
+    error: &'static str,
+    stderr: &'static str,
+}
+
+impl CliDiagnostic {
+    fn new(args: &[&str]) -> Self {
+        Self {
+            enabled: cfg!(debug_assertions)
+                && std::env::var("C2C_CLI_DIAGNOSTICS").as_deref() == Ok("1"),
+            // Never interpolate argv, paths, stdout, stderr or OS error text.
+            command: match args.first().copied() {
+                Some("owner-token") => "owner-token",
+                Some("status") => "status",
+                Some("config") => "config",
+                Some("repository") => "repository",
+                Some("catalog") => "catalog",
+                Some("start") => "start",
+                Some("stop") => "stop",
+                _ => "other",
+            },
+            started: Instant::now(), exit: None, error: "spawn", stderr: "not-collected",
+        }
+    }
+
+    fn summary(&self) -> String {
+        format!("[c2c cli] command={} exit={:?} elapsed_ms={} error={} stderr={}",
+            self.command, self.exit, self.started.elapsed().as_millis(), self.error, self.stderr)
+    }
+}
+
+impl Drop for CliDiagnostic {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        if self.enabled { eprintln!("{}", self.summary()); }
+    }
+}
+
 fn cli_output(root: &Payload, args: &[&str], timeout: Duration, allow_nonzero: bool) -> Result<String, String> {
+    cli_output_with_stdin(root, args, timeout, allow_nonzero, None)
+}
+
+fn cli_output_with_stdin(root: &Payload, args: &[&str], timeout: Duration,
+                         allow_nonzero: bool, input: Option<&str>) -> Result<String, String> {
+    let mut diagnostic = CliDiagnostic::new(args);
     let profiling = cfg!(debug_assertions) && std::env::var("C2C_CI_PERF_RUN").as_deref() == Ok("1");
     let process_started = Instant::now();
-    let config = root.home.join(".config");
+    let config = config_home(root);
     // Read-only list commands must work even before the preview workspace
     // has been initialized. Mutating operations always call ensure_workspace.
     let workdir = if root.workspace.is_dir() {
@@ -385,11 +553,17 @@ fn cli_output(root: &Payload, args: &[&str], timeout: Duration, allow_nonzero: b
     } else {
         root.cli.parent().ok_or("검증된 CLI 작업 디렉터리를 찾지 못했습니다.")?
     };
+    diagnostic.error = "entrypoint";
+    let entrypoint = node_entrypoint(&root.cli);
+    if fs::canonicalize(&entrypoint).ok().as_ref() != Some(&root.cli) {
+        return Err("CLI 진입점 경로가 검증된 번들과 일치하지 않습니다.".into());
+    }
+    diagnostic.error = "spawn";
     let mut command = Command::new(&root.node);
-    command.arg(&root.cli).args(args)
+    command.arg(entrypoint).args(args)
         .current_dir(workdir)
-        .stdin(Stdio::null()).stdout(Stdio::piped())
-        .stderr(if profiling { Stdio::piped() } else { Stdio::null() });
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped())
+        .stderr(if profiling || diagnostic.enabled { Stdio::piped() } else { Stdio::null() });
     // A strict inherited-env allowlist prevents legacy C2C credentials,
     // Cloudflare tunnel tokens and host config from leaking into a child.
     command.env_clear();
@@ -411,6 +585,11 @@ fn cli_output(root: &Payload, args: &[&str], timeout: Duration, allow_nonzero: b
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
     let mut child = command.spawn().map_err(|_| "번들 CLI를 실행할 수 없습니다.")?;
+    let writer = input.map(|input| {
+        let stdin = child.stdin.take();
+        let bytes = input.as_bytes().to_vec();
+        thread::spawn(move || stdin.is_some_and(|mut pipe| pipe.write_all(&bytes).is_ok()))
+    });
     let stdout = child.stdout.take();
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -419,22 +598,27 @@ fn cli_output(root: &Payload, args: &[&str], timeout: Duration, allow_nonzero: b
         }
         bytes
     });
-    let stderr_reader = if profiling {
+    diagnostic.error = "wait";
+    let stderr_reader = if profiling || diagnostic.enabled {
         let stderr = child.stderr.take();
         Some(thread::spawn(move || {
             let mut bytes = Vec::new();
-            if let Some(pipe) = stderr {
-                let _ = pipe.take(64 * 1024).read_to_end(&mut bytes);
+            if let Some(mut pipe) = stderr {
+                let _ = (&mut pipe).take(64 * 1024).read_to_end(&mut bytes);
+                // Bound retained memory without breaking a verbose child's pipe.
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
             }
             bytes
         }))
     } else { None };
     let deadline = Instant::now() + timeout;
+    let mut wait_failed = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => break None,
+            Ok(None) => break None,
+            Err(_) => { wait_failed = true; break None; }
         }
     };
     if status.is_none() {
@@ -443,11 +627,13 @@ fn cli_output(root: &Payload, args: &[&str], timeout: Duration, allow_nonzero: b
         let _ = child.kill();
         let _ = child.wait();
     }
+    let input_sent = writer.map_or(true, |writer| writer.join().unwrap_or(false));
     let bytes = reader.join().unwrap_or_default();
     if let Some(reader) = stderr_reader {
         let captured = reader.join().unwrap_or_default();
-        // Only extract the numerical CLI handler duration. Never expose,
-        // persist or print stderr, which may contain sensitive values.
+        diagnostic.stderr = stderr_category(&captured);
+        // Only extract fixed error categories and numerical handler duration.
+        // Never expose, persist or print raw stderr or its paths/credentials.
         let text = String::from_utf8_lossy(&captured);
         CI_CLI_HANDLER_MS.with(|value| value.set(parse_cli_perf_line(&text)));
     }
@@ -457,21 +643,175 @@ fn cli_output(root: &Payload, args: &[&str], timeout: Duration, allow_nonzero: b
         });
     }
     if status.is_none() {
+        diagnostic.error = if wait_failed { "wait" } else { "timeout" };
         return Err("CLI 작업 시간이 초과됐습니다. 관리 상태를 새로 확인하세요.".into());
     }
+    diagnostic.exit = status.and_then(|s| s.code());
+    diagnostic.error = if status.is_some_and(|s| s.success()) { "none" } else { "exit" };
     if !allow_nonzero && !status.is_some_and(|s| s.success()) {
+        if args.first() == Some(&"start") && bytes.len() <= MAX_OUTPUT &&
+            serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+                .and_then(|value| value["code"].as_str().map(str::to_owned))
+                .as_deref() == Some("QUICK_TUNNEL_RATE_LIMITED")
+        {
+            return Err("Cloudflare가 공개 주소 발급을 제한했습니다. 잠시 후 다시 시도하거나 외부 공개를 끄고 시작하세요.".into());
+        }
         return Err("CLI가 요청을 거부했습니다. 기존 인스턴스와 충돌하거나 소유권을 확인하지 못했을 수 있습니다.".into());
     }
+    if !input_sent { return Err("CLI에 입력을 전달하지 못했습니다.".into()); }
     if bytes.len() > MAX_OUTPUT {
+        diagnostic.error = "output-limit";
         return Err("CLI 응답이 예상 범위를 초과했습니다.".into());
     }
-    String::from_utf8(bytes).map_err(|_| "CLI 응답이 UTF-8이 아닙니다.".into())
+    String::from_utf8(bytes).map_err(|_| {
+        diagnostic.error = "utf8";
+        "CLI 응답이 UTF-8이 아닙니다.".into()
+    })
 }
 
 fn cli_command(root: &Payload, args: &[&str], timeout: Duration) -> Result<serde_json::Value, String> {
     let output = cli_output(root, args, timeout, false)?;
     serde_json::from_str(&output)
         .map_err(|_| "CLI가 유효한 상태 JSON을 반환하지 않았습니다.".into())
+}
+
+pub(crate) async fn change_owned_runtime_secret(name: String, value: Option<String>) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = payload()?;
+        let _guard = MUTATION_LOCK.get_or_init(|| Mutex::new(())).lock()
+            .map_err(|_| "비밀정보 변경을 시작할 수 없습니다.")?;
+        if let Some(value) = value.as_deref() {
+            if value.trim().is_empty() || value.len() > 4096 {
+                return Err("비밀정보 값은 1~4096바이트여야 합니다.".into());
+            }
+            let output = cli_output_with_stdin(&root, &["secret", "set", &name, "--stdin"],
+                Duration::from_secs(15), false, Some(value))?;
+            let result: serde_json::Value = serde_json::from_str(&output)
+                .map_err(|_| "비밀정보 저장을 확인할 수 없습니다.")?;
+            if result["stored"] != true { return Err("비밀정보 저장을 확인할 수 없습니다.".into()); }
+            return Ok(serde_json::json!({ "name": name, "stored": true }));
+        }
+        let result = cli_command(&root, &["secret", "remove", &name], Duration::from_secs(15))?;
+        Ok(serde_json::json!({ "name": name, "removed": result["removed"] == true }))
+    }).await.map_err(|_| "비밀정보 변경 작업에 실패했습니다.".to_string())?
+}
+
+#[derive(Deserialize, Serialize)]
+struct ConfigImportChange {
+    group: String,
+    name: String,
+    action: String,
+}
+
+#[derive(Serialize)]
+pub struct ConfigImportPreview {
+    serial: u64,
+    changes: Vec<ConfigImportChange>,
+}
+
+struct PendingConfigImport {
+    serial: u64,
+    revision: String,
+    input: String,
+}
+
+static CONFIG_IMPORT: Mutex<Option<PendingConfigImport>> = Mutex::new(None);
+static CONFIG_IMPORT_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+#[tauri::command]
+#[cfg(target_os = "windows")]
+pub async fn export_owned_config(app: tauri::AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let root = payload()?;
+        let data = cli_output(&root, &["config", "export"], Duration::from_secs(15), false)?;
+        let bundle: serde_json::Value = serde_json::from_str(&data).map_err(|_| "구성 백업 응답을 확인할 수 없습니다.")?;
+        if bundle["containsSecrets"] != false { return Err("자격 증명 제외 여부를 확인할 수 없습니다.".into()); }
+        let selected = app.dialog().file().add_filter("JSON", &["json"])
+            .set_file_name("c2c-config.json").blocking_save_file();
+        let Some(selected) = selected else { return Ok(false); };
+        let path = selected.into_path().map_err(|_| "백업 저장 위치를 확인할 수 없습니다.")?;
+        let serial = CONFIG_IMPORT_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_extension(format!("c2c-{}-{serial}.tmp", std::process::id()));
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
+            .map_err(|_| "백업 파일을 만들 수 없습니다.")?;
+        let written = file.write_all(data.as_bytes()).and_then(|_| file.sync_all());
+        drop(file);
+        if written.and_then(|_| fs::rename(&temporary, &path)).is_err() {
+            let _ = fs::remove_file(&temporary);
+            return Err("백업 파일을 저장할 수 없습니다.".into());
+        }
+        Ok(true)
+    }).await.map_err(|_| "구성 백업 작업이 중단됐습니다.".to_string())?
+}
+
+#[tauri::command]
+#[cfg(not(target_os = "windows"))]
+pub async fn export_owned_config() -> Result<bool, String> {
+    Err("Windows Tauri 앱에서만 구성 백업을 지원합니다.".into())
+}
+
+#[tauri::command]
+#[cfg(target_os = "windows")]
+pub async fn preview_owned_config_import(app: tauri::AppHandle) -> Result<Option<ConfigImportPreview>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt;
+        let root = payload()?;
+        let selected = app.dialog().file().add_filter("JSON", &["json"]).blocking_pick_file();
+        let Some(selected) = selected else { return Ok(None); };
+        let path = selected.into_path().map_err(|_| "백업 파일을 확인할 수 없습니다.")?;
+        let file = fs::File::open(path).map_err(|_| "백업 파일을 열 수 없습니다.")?;
+        if !file.metadata().is_ok_and(|meta| meta.is_file()) { return Err("일반 JSON 파일을 선택하세요.".into()); }
+        let mut bytes = Vec::new();
+        file.take((MAX_OUTPUT + 1) as u64).read_to_end(&mut bytes)
+            .map_err(|_| "백업 파일을 읽을 수 없습니다.")?;
+        if bytes.len() > MAX_OUTPUT { return Err("백업 파일은 최대 128KB까지 가져올 수 있습니다.".into()); }
+        let input = String::from_utf8(bytes).map_err(|_| "UTF-8 JSON 백업 파일을 선택하세요.")?;
+        let input = input.trim_start_matches('\u{feff}').to_owned();
+        let output = cli_output_with_stdin(&root, &["config", "import", "--stdin", "--preview"],
+            Duration::from_secs(15), false, Some(&input))?;
+        let value: serde_json::Value = serde_json::from_str(&output).map_err(|_| "가져오기 미리보기를 읽지 못했습니다.")?;
+        let revision = value["revision"].as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("미리보기 버전을 확인할 수 없습니다.")?.to_owned();
+        let changes = serde_json::from_value(value["changes"].clone()).map_err(|_| "변경 항목을 읽지 못했습니다.")?;
+        let serial = CONFIG_IMPORT_SERIAL.fetch_add(1, Ordering::Relaxed);
+        *CONFIG_IMPORT.lock().map_err(|_| "가져오기 확인을 시작할 수 없습니다.")? =
+            Some(PendingConfigImport { serial, revision, input });
+        Ok(Some(ConfigImportPreview { serial, changes }))
+    }).await.map_err(|_| "구성 미리보기 작업이 중단됐습니다.".to_string())?
+}
+
+#[tauri::command]
+#[cfg(not(target_os = "windows"))]
+pub async fn preview_owned_config_import() -> Result<Option<ConfigImportPreview>, String> {
+    Err("Windows Tauri 앱에서만 구성 가져오기를 지원합니다.".into())
+}
+
+#[tauri::command]
+pub async fn apply_owned_config_import(serial: u64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = payload()?;
+        let _guard = MUTATION_LOCK.get_or_init(|| Mutex::new(())).lock()
+            .map_err(|_| "구성 변경을 시작할 수 없습니다.")?;
+        if record_if_any(&root)?.is_some() { return Err("MCP를 중지한 다음 구성을 가져오세요.".into()); }
+        let pending = {
+            let mut choice = CONFIG_IMPORT.lock().map_err(|_| "가져오기 미리보기를 확인하지 못했습니다.")?;
+            if choice.as_ref().map_or(true, |choice| choice.serial != serial) {
+                return Err("파일을 다시 선택하고 변경 항목을 확인하세요.".into());
+            }
+            choice.take().ok_or("가져오기 미리보기가 없습니다.")?
+        };
+        cli_output_with_stdin(&root, &["config", "import", "--stdin", "--expect", &pending.revision],
+            Duration::from_secs(20), false, Some(&pending.input))?;
+        Ok(())
+    }).await.map_err(|_| "구성 가져오기 작업이 중단됐습니다.".to_string())?
+}
+
+#[tauri::command]
+pub fn cancel_owned_config_import(serial: u64) -> Result<(), String> {
+    let mut pending = CONFIG_IMPORT.lock().map_err(|_| "가져오기 선택을 취소하지 못했습니다.")?;
+    if pending.as_ref().is_some_and(|choice| choice.serial == serial) { *pending = None; }
+    Ok(())
 }
 
 /// Only callers with a fixed native command whitelist may invoke this bridge.
@@ -483,6 +823,10 @@ pub(crate) fn parity_cli(args: &[String], mutating: bool, needs_owned_runtime: b
     CI_BUNDLE_VERIFY_MS.with(|value| value.set(None));
     CI_CHILD_PROCESS_MS.with(|value| value.set(None));
     let root = payload()?;
+    if args.first().map(String::as_str) == Some("repository") &&
+        args.get(1).map(String::as_str) == Some("discover") && !root.workspace.is_dir() {
+        return Ok(r#"{"projects":[]}"#.into());
+    }
     // The read-only CLI is authoritative for its own state and errors.
     // Avoid GUI-only workspace creation, PID/Health checks and extra CLI
     // config calls before forwarding simple status/catalog/log requests.
@@ -521,7 +865,7 @@ pub(crate) fn parity_cli(args: &[String], mutating: bool, needs_owned_runtime: b
 /// launches for the project/profile overview. No native config parsing.
 pub(crate) fn read_combined_catalog() -> Result<serde_json::Value, String> {
     let root = payload()?;
-    cli_command(&root, &["catalog", "list"], Duration::from_secs(20))
+    cli_command(&root, &["catalog", "list", "--instance", INSTANCE], Duration::from_secs(20))
 }
 
 // The CLI does not expose a global mutable "profile use" command.
@@ -564,32 +908,49 @@ fn registered_repository_path(root: &Payload, id: &str) -> Result<PathBuf, Strin
     fs::canonicalize(root).map_err(|_| "프로젝트 경로를 확인하지 못했습니다.".into())
 }
 
+pub(crate) async fn release_owned_project_lock(id: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = payload()?;
+        let _guard = MUTATION_LOCK.get_or_init(|| Mutex::new(())).lock()
+            .map_err(|_| "잠금 해제를 시작할 수 없습니다.")?;
+        let project = registered_repository_path(&root, &id)?;
+        let path = node_entrypoint(&project);
+        let path = path.to_str().ok_or("프로젝트 경로를 확인할 수 없습니다.")?;
+        cli_command(&root, &["lock", "release", path, "--force"], Duration::from_secs(15))
+    }).await.map_err(|_| "프로젝트 잠금 해제에 실패했습니다.".to_string())?
+}
+
 fn selected_workspace(root: &Payload) -> Result<Option<(String, PathBuf)>, String> {
     selected_repository(root)?
         .map(|id| registered_repository_path(root, &id).map(|path| (id, path)))
         .transpose()
 }
 
-// F5-C3: a former GUI "default project" is a startup preference, not a
-// required catalog selection. Clear only this preview instance's setting
-// during an explicit stopped-instance mutation or start. Never touch legacy.
-fn clear_startup_repository_preference(root: &Payload) -> Result<(), String> {
-    if selected_repository(root)?.is_none() { return Ok(()); }
-    let result = cli_command(
-        root, &["config", "unset", "repository", "--instance", INSTANCE],
-        Duration::from_secs(12)
-    )?;
-    if result["updated"] != true || result["unset"] != true ||
-       result["instance"] != INSTANCE || selected_repository(root)?.is_some() {
-        return Err("Tauri 전용 기본 프로젝트 설정을 해제하지 못했습니다. 목록과 CLI 설정을 확인하세요.".into());
-    }
-    Ok(())
-}
-
 /// F5-C2 only: the native picker holds the folder; the WebView can supply
 /// a bounded project id/name but NEVER a path or a CLI command.
 pub(crate) fn verify_preview_bundle() -> Result<(), String> {
     payload().map(|_| ())
+}
+
+#[tauri::command]
+pub async fn register_owned_discovered_repository(id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !valid_repository_id(&id) { return Err("프로젝트 ID가 올바르지 않습니다.".into()); }
+        let root = payload()?;
+        let found = cli_command(&root,
+            &["repository", "discover", "--instance", INSTANCE, "--workspace", "."],
+            Duration::from_secs(15))?;
+        let mut matches = found["projects"].as_array().ok_or("발견한 프로젝트를 읽지 못했습니다.")?
+            .iter().filter(|project| project["projectId"] == id);
+        let project = matches.next().ok_or("발견 목록이 바뀌었습니다. 다시 검색하세요.")?;
+        if matches.next().is_some() { return Err("ID가 중복됩니다. 프로젝트 추가에서 폴더를 선택하세요.".into()); }
+        let folder = project["root"].as_str().ok_or("프로젝트 경로를 확인하지 못했습니다.")?;
+        let workspace = fs::canonicalize(&root.workspace).map_err(|_| "작업공간을 확인하지 못했습니다.")?;
+        let folder = fs::canonicalize(folder).map_err(|_| "프로젝트 폴더를 확인하지 못했습니다.")?;
+        if !folder.starts_with(&workspace) { return Err("작업공간 밖의 프로젝트입니다.".into()); }
+        let name = project["name"].as_str().ok_or("프로젝트 이름을 확인하지 못했습니다.")?;
+        register_picked_repository(&folder, &id, name)
+    }).await.map_err(|_| "발견한 프로젝트 등록에 실패했습니다.".to_string())?
 }
 
 pub(crate) fn register_picked_repository(folder: &Path, id: &str, name: &str) -> Result<(), String> {
@@ -699,11 +1060,6 @@ fn unregister_repository(root: &Payload, id: &str) -> Result<(), String> {
     let repositories = catalog["repositories"].as_array()
         .ok_or("Tauri 전용 프로젝트 목록을 읽지 못했습니다.")?;
     validate_unregistration(id, repositories)?;
-    // A legacy Tauri startup preference may point to the project about to
-    // be unregistered. Clearing it before removal avoids a dangling ID.
-    // This action is only reachable when no owned runtime record/port exists.
-    clear_startup_repository_preference(root)?;
-
     // Only the fixed CLI 'repository remove <id>' verb is allowed. No shell,
     // filesystem deletion, arbitrary path, credential, or tunnel operation.
     let result = cli_command(root, &["repository", "remove", id], Duration::from_secs(20))?;
@@ -715,9 +1071,6 @@ fn unregister_repository(root: &Payload, id: &str) -> Result<(), String> {
         .ok_or("제거 후 프로젝트 목록 형식을 확인하지 못했습니다.")?;
     if remaining.iter().any(|item| item["id"] == id) {
         return Err("등록 해제 후에도 프로젝트가 목록에 남아 있습니다. 목록을 새로 확인하세요.".into());
-    }
-    if selected_repository(root)?.is_some() {
-        return Err("등록 해제 뒤 전용 기본 프로젝트 설정이 남아 있습니다. CLI 설정을 확인하세요.".into());
     }
     Ok(())
 }
@@ -734,6 +1087,17 @@ pub async fn unregister_owned_repository(id: String) -> Result<(), String> {
 mod f5c3_unregistration_tests {
     use super::*;
     #[test]
+    fn named_tunnel_settings_require_a_dns_hostname_and_token() {
+        assert!(valid_named_hostname("mcp.example.com"));
+        assert!(valid_tunnel_token("abcdefghijk-uvwxyz0123456789"));
+        for hostname in ["127.0.0.1", "localhost", "app.internal", "foo.trycloudflare.com",
+            "https://mcp.example.com", "mcp.example.com:443", "mcp.example.com/path", "-mcp.example.com"] {
+            assert!(!valid_named_hostname(hostname), "{hostname}");
+        }
+        assert!(!valid_tunnel_token("token with spaces"));
+    }
+
+    #[test]
     fn rejects_invalid_missing_and_ambiguous_project_ids() {
         let entries = vec![serde_json::json!({"id":"first","available":true}),
                            serde_json::json!({"id":"gone","available":false})];
@@ -747,6 +1111,7 @@ mod f5c3_unregistration_tests {
 }
 
 fn ensure_workspace(root: &Payload) -> Result<(), String> {
+    if SHARED_CLI { return Ok(()); }
     fs::create_dir_all(&root.home).map_err(|_| "격리된 CLI 저장 공간을 만들지 못했습니다.")?;
     fs::create_dir_all(root.home.join(".config")).map_err(|_| "격리 설정 디렉터리를 만들지 못했습니다.")?;
     fs::create_dir_all(&root.workspace).map_err(|_| "격리 작업 공간을 만들지 못했습니다.")?;
@@ -782,6 +1147,113 @@ fn rotation_preflight(record_exists: bool, port_busy: bool) -> Result<(), &'stat
     }
 }
 
+#[derive(serde::Deserialize)]
+struct NamedTunnelConfig {
+    hostname: String,
+    token: String,
+}
+
+fn named_tunnel_path(root: &Payload) -> PathBuf {
+    root.home.join(".config").join("named-tunnel.dpapi")
+}
+
+fn valid_named_hostname(host: &str) -> bool {
+    let labels: Vec<_> = host.split('.').collect();
+    host.len() <= 253 && labels.len() >= 2 &&
+        labels.last().is_some_and(|label| label.bytes().any(|byte| byte.is_ascii_lowercase())) &&
+        !["local", "localhost", "internal", "test", "invalid"].iter().any(|suffix| labels.last() == Some(suffix)) &&
+        host != "trycloudflare.com" && !host.ends_with(".trycloudflare.com") &&
+        labels.iter().all(|label| !label.is_empty() && label.len() <= 63 &&
+            !label.starts_with('-') && !label.ends_with('-') &&
+            label.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+}
+
+fn valid_tunnel_token(token: &str) -> bool {
+    (20..=4096).contains(&token.len()) && token.bytes().all(|byte|
+        byte.is_ascii_alphanumeric() || b"-_+/=.".contains(&byte))
+}
+
+fn named_tunnel(root: &Payload) -> Result<Option<NamedTunnelConfig>, String> {
+    let bytes = match fs::read(named_tunnel_path(root)) {
+        Ok(bytes) if bytes.len() <= 8192 => bytes,
+        Ok(_) => return Err("저장된 고정 도메인 설정이 올바르지 않습니다.".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("고정 도메인 설정을 읽지 못했습니다.".into()),
+    };
+    let decoded = crate::migration_backup::dpapi::decrypt(&bytes)?;
+    let config: NamedTunnelConfig = serde_json::from_slice(&decoded)
+        .map_err(|_| "저장된 고정 도메인 설정이 올바르지 않습니다.")?;
+    if !valid_named_hostname(&config.hostname) || !valid_tunnel_token(&config.token) {
+        return Err("저장된 고정 도메인 설정이 올바르지 않습니다.".into());
+    }
+    Ok(Some(config))
+}
+
+fn configured_named_hostname(root: &Payload) -> Result<Option<String>, String> {
+    let file = config_home(root).join("chatgpt2codex").join("config.json");
+    match fs::read(file) {
+        Ok(bytes) => {
+            let config: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "공통 서버 설정의 형식이 올바르지 않습니다.")?;
+            let scope = &config["instances"][INSTANCE];
+            let defaults = &config["defaults"];
+            let mode = scope.get("publicAddressMode").or_else(|| defaults.get("publicAddressMode"));
+            if mode.and_then(|value| value.as_str()) == Some("quick") { return Ok(None); }
+            if let Some(hostname) = scope.get("publicHostname").or_else(|| defaults.get("publicHostname")) {
+                let host = hostname.as_str().unwrap_or("").trim().to_ascii_lowercase();
+                if !valid_named_hostname(&host) { return Err("저장된 고정 도메인이 올바르지 않습니다.".into()); }
+                return Ok(Some(host));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("공통 서버 설정을 읽지 못했습니다.".into()),
+    }
+    if SHARED_CLI { return Ok(None); }
+    Ok(named_tunnel(root)?.map(|config| config.hostname))
+}
+
+#[tauri::command]
+pub async fn inspect_owned_named_tunnel() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let root = payload()?;
+        let value = cli_command(&root, &["public", "config", "show", "--instance", INSTANCE], Duration::from_secs(15))?;
+        Ok(value["hostname"].as_str().map(str::to_owned))
+    }).await.map_err(|_| "고정 도메인 설정을 확인하지 못했습니다.".to_string())?
+}
+
+#[tauri::command]
+pub async fn set_owned_named_tunnel(hostname: Option<String>, token: Option<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let lock = MUTATION_LOCK.get_or_init(|| Mutex::new(()));
+        let _guard = lock.lock().map_err(|_| "서버 설정을 변경할 수 없습니다.")?;
+        let root = payload()?;
+        if record_if_any(&root)?.is_some() {
+            return Err("MCP를 중지한 후 공개 주소를 변경하세요.".into());
+        }
+        let Some(hostname) = hostname else {
+            cli_command(&root, &["public", "config", "quick", "--instance", INSTANCE], Duration::from_secs(15))?;
+            return Ok(None);
+        };
+        let hostname = hostname.trim().to_ascii_lowercase();
+        let token = token.as_deref().unwrap_or("").trim();
+        if !valid_named_hostname(&hostname) || !valid_tunnel_token(token) {
+            return Err("Cloudflare 호스트 이름과 터널 토큰을 확인하세요.".into());
+        }
+        let output = cli_output_with_stdin(&root,
+            &["public", "config", "named", &hostname, "--stdin", "--instance", INSTANCE],
+            Duration::from_secs(15), false, Some(token))?;
+        let value: serde_json::Value = serde_json::from_str(&output)
+            .map_err(|_| "CLI 공개 주소 설정 응답을 읽지 못했습니다.")?;
+        if value["hostname"] != hostname { return Err("고정 도메인 저장을 확인하지 못했습니다.".into()); }
+        Ok(Some(hostname))
+    }).await.map_err(|_| "고정 도메인 설정을 변경하지 못했습니다.".to_string())?
+}
+
+pub(crate) fn owned_named_connector(connector: &str) -> bool {
+    payload().ok().and_then(|root| configured_named_hostname(&root).ok().flatten())
+        .is_some_and(|host| connector == format!("https://{host}/mcp"))
+}
+
 fn status(root: &Payload) -> Result<ManagedResult, String> {
     let ready = owner_configured(root)?;
     let state = cli_command(root, &["status", "--instance", INSTANCE], Duration::from_secs(10))?;
@@ -791,19 +1263,22 @@ fn status(root: &Payload) -> Result<ManagedResult, String> {
     let connector = if tunnel_running {
         state["publicUrl"].as_str()
             .map(|origin| format!("{origin}/mcp"))
-            .filter(|url| crate::public_health::quick_tunnel_health_url(url).is_some())
+            .filter(|url| crate::public_health::quick_tunnel_health_url(url).is_some() ||
+                configured_named_hostname(root).ok().flatten().is_some_and(|host| url == &format!("https://{host}/mcp")))
     } else { None };
     let mut result = response(true, ready, running, if tunnel_running {
-        "Tauri 전용 MCP 및 Quick Tunnel이 실행 중입니다. 공개 HTTPS Health는 별도로 확인해야 합니다."
+        "MCP와 Cloudflare 터널이 실행 중입니다. 공개 HTTPS Health는 별도로 확인해야 합니다."
     } else if running {
-        "Tauri 전용 로컬 MCP 인스턴스가 정상 동작하고 있습니다."
+        "로컬 MCP 서버가 정상 동작하고 있습니다."
     } else if !ready {
-        "독립된 Tauri 인스턴스를 사용하려면 먼저 준비 버튼을 눌러 토큰을 생성하세요."
+        "MCP를 사용하려면 먼저 Owner Token을 설정하세요."
     } else {
         "MCP 서버가 중지돼 있습니다."
     });
-    result.port = state["port"].as_u64()
-        .and_then(|n| u16::try_from(n).ok()).unwrap_or(configured_port(root)?);
+    result.configured_port = configured_port(root)?;
+    result.port = if state["alive"] == true {
+        state["port"].as_u64().and_then(|n| u16::try_from(n).ok()).unwrap_or(result.configured_port)
+    } else { result.configured_port };
     result.tunnel_capable = root.cloudflared.is_some();
     result.token_copy_available = ready && crate::owner_token_vault::available(&root.home);
     result.tunnel_running = tunnel_running;
@@ -823,6 +1298,15 @@ pub(crate) fn owned_public_connector() -> Result<Option<String>, String> {
     }
 }
 
+pub(crate) fn owned_quick_tunnel_health() -> Result<serde_json::Value, String> {
+    let root = payload()?;
+    let mut args = vec!["health", "--instance", INSTANCE, "--quick-tunnel-check"];
+    let named = configured_named_hostname(&root)?;
+    if let Some(host) = named.as_deref() { args.extend(["--named-health-host", host]); }
+    let raw = cli_output(&root, &args, Duration::from_secs(15), true)?;
+    serde_json::from_str(&raw).map_err(|_| "CLI 공개 상태 응답을 읽지 못했습니다.".into())
+}
+
 fn start_owned_at_port(root: &Payload, port: u16, public_start: bool) -> Result<(), String> {
     if port_occupied(port) {
         return Err(format!("포트 {port}이(가) 이미 사용 중입니다. 다른 프로세스는 종료하지 않습니다."));
@@ -830,13 +1314,14 @@ fn start_owned_at_port(root: &Payload, port: u16, public_start: bool) -> Result<
     if public_start && root.cloudflared.is_none() {
         return Err("검증된 Cloudflare Quick Tunnel 번들이 없습니다.".into());
     }
-    clear_startup_repository_preference(root)?;
     let tunnel_mode = if public_start { "cloudflare" } else { "none" };
     let port_text = port.to_string();
     let mut args = vec!["start", "--instance", INSTANCE,
-        "--workspace", root.workspace.to_str().ok_or("유효하지 않은 경로입니다.")?,
         "--host", "127.0.0.1", "--port", port_text.as_str(), "--tunnel", tunnel_mode];
-    if public_start {
+    if !SHARED_CLI {
+        args.extend(["--workspace", root.workspace.to_str().ok_or("유효하지 않은 경로입니다.")?]);
+    }
+    if public_start && !SHARED_CLI {
         // Only the isolated preview may defer the CLI's blocking public HTTPS
         // retry loop. The GUI checks HTTPS separately with its pinned native
         // Quick Tunnel probe; never represent an unverified URL as healthy.
@@ -861,61 +1346,8 @@ fn configure_owned_port(next: u16) -> Result<ManagedResult, String> {
     ensure_workspace(&root)?;
     let lock = MUTATION_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().map_err(|_| "서버 포트 변경 잠금을 획득하지 못했습니다.")?;
-    let previous_setting = configured_port(&root)?;
-    let record = record_if_any(&root)?;
-    let previous_runtime_port = record.as_ref()
-        .and_then(|r| r["port"].as_u64()).and_then(|n| u16::try_from(n).ok())
-        .unwrap_or(previous_setting);
-    if previous_setting == next && previous_runtime_port == next { return status(&root); }
-    if port_occupied(next) && next != previous_runtime_port {
-        return Err(format!("포트 {next}이(가) 이미 사용 중입니다. 다른 서비스는 종료하지 않습니다."));
-    }
-    let public_start = record.as_ref().is_some_and(|r| r["tunnelMode"] == "cloudflare");
-    if record.is_some() {
-        let current = cli_command(&root, &["status", "--instance", INSTANCE], Duration::from_secs(10))?;
-        if current["alive"] != true || current["healthy"] != true {
-            return Err("서버 기록이 있지만 정상 실행 중으로 확인되지 않아 포트를 변경하지 않습니다.".into());
-        }
-        let stopped = cli_command(&root, &["stop", "--instance", INSTANCE], Duration::from_secs(30))?;
-        if stopped["stopped"] != true || stopped["instance"] != INSTANCE {
-            return Err("기존 서버의 정상 중지를 확인하지 못해 포트를 변경하지 않았습니다.".into());
-        }
-        if record_if_any(&root)?.is_some() {
-            return Err("이전 서버의 인스턴스 기록이 남아 있어 포트를 변경하지 않았습니다.".into());
-        }
-    }
-    if let Err(error) = persist_port(&root, next) {
-        if record.is_some() {
-            let _ = start_owned_at_port(&root, previous_runtime_port, public_start);
-        }
-        return Err(error);
-    }
-    if record.is_some() {
-        if let Err(error) = start_owned_at_port(&root, next, public_start) {
-            // The CLI may have started a process before reporting an error.
-            // Never attempt to launch the old port while a new listener or
-            // even a partial ownership record could remain alive.
-            let residual = match record_if_any(&root) {
-                Ok(Some(_)) => true,
-                Ok(None) => port_occupied(next),
-                Err(_) => true,
-            };
-            if residual {
-                return Err(format!(
-                    "새 포트 {next}의 시작 확인에 실패했습니다: {error}. 실행 기록이나 포트 점유가 남아 있어 자동 복구하지 않습니다. 서버 상태를 확인하세요."
-                ));
-            }
-            let rollback_config = persist_port(&root, previous_setting);
-            let rollback_start = if rollback_config.is_ok() {
-                start_owned_at_port(&root, previous_runtime_port, public_start)
-            } else {
-                Err("이전 포트 설정을 복원하지 못했습니다.".into())
-            };
-            return match rollback_start {
-                Ok(()) => Err(format!("포트 변경에 실패하여 이전 서버를 복구했습니다: {error}")),
-                Err(recovery) => Err(format!("포트 변경 실패: {error}; 이전 서버 복구에도 실패했습니다: {recovery}")),
-            };
-        }
+    if configured_port(&root)? != next {
+        persist_port(&root, next)?;
     }
     status(&root)
 }
@@ -944,6 +1376,7 @@ fn operate(root: Payload, action: &str) -> Result<ManagedResult, String> {
             let mut value = response(true, true, false,
                 "전용 Owner Token을 생성했습니다. 한 번만 보여주므로 안전하게 보관하세요.");
             value.port = configured_port(&root)?;
+            value.configured_port = value.port;
             // The canonical CLI persists only SHA-256; the optional DPAPI vault
             // allows safe later copying without reissuing a token.
             value.token_copy_available = crate::owner_token_vault::store(&root.home, token).is_ok();
@@ -973,6 +1406,7 @@ fn operate(root: Payload, action: &str) -> Result<ManagedResult, String> {
             let mut value = response(true, true, false,
                 "Tauri 전용 Owner Token을 재발급했습니다. 기존 OAuth 승인은 무효화됐으며 ChatGPT를 다시 연결해야 합니다.");
             value.port = configured_port(&root)?;
+            value.configured_port = value.port;
             // The canonical CLI persists only SHA-256; the optional DPAPI vault
             // allows safe later copying without reissuing a token.
             value.token_copy_available = crate::owner_token_vault::store(&root.home, token).is_ok();
@@ -982,6 +1416,19 @@ fn operate(root: Payload, action: &str) -> Result<ManagedResult, String> {
             value.one_time_owner_token = Some(token.to_string());
             value.tunnel_capable = root.cloudflared.is_some();
             Ok(value)
+        }
+        "public-on" | "public-off" => {
+            if action == "public-on" && root.cloudflared.is_none() {
+                return Err("검증된 Cloudflare 터널 실행 파일이 없습니다.".into());
+            }
+            let record = record_if_any(&root)?.ok_or("실행 중인 MCP를 찾을 수 없습니다.")?;
+            let enable = action == "public-on";
+            let args = ["public", if enable { "on" } else { "off" }, "--instance", INSTANCE];
+            let result = cli_command(&root, &args, Duration::from_secs(85))?;
+            if result["pid"] != record["pid"] || result["publicUrl"].is_string() != enable {
+                return Err("CLI에서 외부 공개 변경을 확인하지 못했습니다.".into());
+            }
+            status(&root)
         }
         "start" | "start-public" | "stop" | "restart" => {
             let ready = owner_configured(&root)?;
@@ -1005,6 +1452,13 @@ fn operate(root: Payload, action: &str) -> Result<ManagedResult, String> {
                     Err("재시작할 전용 인스턴스가 없습니다.".into())
                 };
             }
+            let next_port = if action == "stop" { None } else { Some(configured_port(&root)?) };
+            if let Some(port) = next_port.filter(|_| action == "restart") {
+                let active_port = record.as_ref().and_then(|value| value["port"].as_u64());
+                if active_port != Some(u64::from(port)) && port_occupied(port) {
+                    return Err(format!("다음 포트 {port}이(가) 이미 사용 중입니다. 기존 MCP는 계속 실행됩니다."));
+                }
+            }
             if action == "stop" || action == "restart" {
                 // Actual PID is independently verified by the audited CLI
                 // Windows CIM commandline+creation-time ownership guard.
@@ -1015,10 +1469,10 @@ fn operate(root: Payload, action: &str) -> Result<ManagedResult, String> {
                     return Err("CLI가 인스턴스 중지를 확인하지 못했습니다.".into());
                 }
             }
-            if action == "start" || action == "start-public" || action == "restart" {
+            if let Some(port) = next_port {
                 let was_public = action == "restart" && record.as_ref().is_some_and(|v|
                     v["tunnelMode"] == "cloudflare");
-                start_owned_at_port(&root, configured_port(&root)?,
+                start_owned_at_port(&root, port,
                     action == "start-public" || was_public)?;
             }
             status(&root)
@@ -1037,9 +1491,16 @@ fn cli_stop_allows_exit(result: &serde_json::Value) -> bool {
 }
 
 pub(crate) fn stop_owned_for_complete_exit() -> Result<(), String> {
+    if SHARED_CLI {
+        let record = instance_record_path(&runtime_home()?);
+        if matches!(fs::symlink_metadata(record), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(());
+        }
+    }
     let root = payload()?;
     let lock = MUTATION_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().map_err(|_| "CLI 제어 잠금에 실패했습니다.")?;
+    if SHARED_CLI { record_if_any(&root)?; }
     let result = cli_command(
         &root, &["stop", "--instance", INSTANCE], Duration::from_secs(30)
     )?;
@@ -1051,12 +1512,31 @@ pub(crate) fn stop_owned_for_complete_exit() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn manage_owned_cli(action: String) -> Result<ManagedResult, String> {
-    if !matches!(action.as_str(), "status" | "prepare" | "rotate-token" | "start" | "start-public" | "stop" | "restart") {
+    if !matches!(action.as_str(), "status" | "prepare" | "rotate-token" | "start" | "start-public" | "public-on" | "public-off" | "stop" | "restart") {
         return Err("허용되지 않은 CLI 작업입니다.".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let root = payload()?;
-        operate(root, &action)
+        let started = Instant::now();
+        let log_action = matches!(action.as_str(), "start-public" | "public-on" | "public-off" | "stop" | "restart");
+        if log_action {
+            crate::public_health::log_public_diagnostic(&action, "requested", started);
+        }
+        let (result, outcome) = match payload() {
+            Ok(root) => {
+                let result = operate(root, &action);
+                let outcome = match &result {
+                    Ok(_) => "ok",
+                    Err(message) if message.starts_with("Cloudflare가 공개 주소 발급을 제한했습니다.") => "http_429",
+                    Err(_) => "operation_failed",
+                };
+                (result, outcome)
+            }
+            Err(error) => (Err(error), "bundle_check_failed"),
+        };
+        if log_action {
+            crate::public_health::log_public_diagnostic(&action, outcome, started);
+        }
+        result
     })
     .await
     .map_err(|_| "CLI 수명주기 작업이 실패했습니다.".to_owned())?
@@ -1098,6 +1578,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn diagnostics_never_echo_arguments_or_stderr() {
+        let diagnostic = CliDiagnostic::new(&["owner-token", "--set-stdin", "private-token"]);
+        let report = diagnostic.summary();
+        assert!(report.contains("command=owner-token"));
+        assert!(!report.contains("private-token"));
+        assert_eq!(stderr_category(b"Error: EISDIR: illegal operation on a directory, lstat 'C:\\private'"), "node-eisdir-lstat");
+        assert_eq!(stderr_category(b"token=private C:\\private EISDIR"), "unclassified");
+        assert_eq!(stderr_category(b""), "empty");
+        assert_eq!(CliDiagnostic::new(&["private-token"]).command, "other");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn node_entrypoint_preserves_windows_drive_and_unc_paths() {
+        for (input, expected) in [
+            (r"\\?\C:\preview\cli.js", r"C:\preview\cli.js"),
+            (r"\\?\UNC\server\share\cli.js", r"\\server\share\cli.js"),
+            (r"C:\한글 preview\cli.js", r"C:\한글 preview\cli.js"),
+        ] {
+            assert_eq!(node_entrypoint(Path::new(input)), PathBuf::from(expected));
+        }
+    }
+
+    // Explicit, read-only probe through the same verified bundle and status
+    // implementation as manage_owned_cli. Never prepares or starts an instance.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the local development bundle and explicit isolated appdata"]
+    fn development_bundle_status_path() {
+        let local = std::env::var_os("C2C_TEST_LOCALAPPDATA")
+            .expect("set C2C_TEST_LOCALAPPDATA to the preview appdata parent");
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug");
+        let root = payload_for(&directory, &PathBuf::from(local)).unwrap();
+        assert!(owner_configured(&root).is_ok(), "owner status failed");
+        assert!(status(&root).is_ok(), "managed status failed");
+    }
+
+    #[cfg(all(windows, feature = "shared-cli"))]
+    #[test]
+    #[ignore = "requires a disposable Windows CLI installation fixture"]
+    fn shared_windows_cli_lifecycle() {
+        let fixture = PathBuf::from(std::env::var_os("C2C_TEST_SHARED_ROOT").expect("fixture root"));
+        let fixture = fixture.canonicalize().unwrap();
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        let home = runtime_home().unwrap();
+        assert_eq!(local.canonicalize().unwrap(), fixture.join("local"));
+        assert_eq!(home.canonicalize().unwrap(), fixture.join("home"));
+        assert_eq!(config_home(&shared_payload().unwrap()).canonicalize().unwrap(), fixture.join("config"));
+
+        let root = shared_payload().unwrap();
+        assert_eq!(status(&root).unwrap().instance, "default");
+        assert!(!status(&root).unwrap().running);
+        assert!(!owner_configured(&root).unwrap());
+        cli_command(&root, &["owner-token", "--generate"], Duration::from_secs(15)).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        persist_port(&root, port).unwrap();
+        assert_eq!(configured_port(&root).unwrap(), port);
+
+        // Simulate a terminal invocation of the installed CLI with its
+        // implicit instance. The GUI must see, then stop, that same process.
+        let terminal = cli_command(&root, &["start", "--tunnel", "none"], Duration::from_secs(40)).unwrap();
+        assert_eq!(terminal["started"], true);
+        let observed = status(&root).unwrap();
+        let stopped = operate(shared_payload().unwrap(), "stop");
+        assert!(observed.running);
+        assert_eq!(observed.port, port);
+        assert!(!stopped.unwrap().running);
+
+        let started = operate(shared_payload().unwrap(), "start").unwrap();
+        let terminal = cli_command(&root, &["status"], Duration::from_secs(15)).unwrap();
+        let stopped = cli_command(&root, &["stop"], Duration::from_secs(35));
+        assert!(started.running);
+        let default = terminal.as_array().unwrap().iter().find(|row| row["name"] == "default").unwrap();
+        assert_eq!(default["alive"], true);
+        assert_eq!(default["port"].as_u64(), Some(u64::from(port)));
+        assert_eq!(stopped.unwrap()["stopped"], true);
+    }
+
+    #[test]
+    fn matches_only_the_exact_release_version_and_protocol() {
+        let version = env!("C2C_CLI_VERSION");
+        assert!(validate_shared_cli_version(&serde_json::json!({"protocol": 1, "version": version})).is_ok());
+        assert!(validate_shared_cli_version(&serde_json::json!({"protocol": 1, "version": "0.0.0"})).is_err());
+        assert!(validate_shared_cli_version(&serde_json::json!({"protocol": 1})).is_err());
+        assert!(validate_shared_cli_version(&serde_json::json!({"protocol": 2, "version": version})).is_err());
+    }
+
+    #[test]
     fn cli_perf_extractor_never_captures_stderr_secrets() {
         assert_eq!(parse_cli_perf_line("[c2c perf] status: 14ms\n"), Some(14));
         assert_eq!(parse_cli_perf_line("token=private\n[c2c perf] repository list: 51ms\n"), Some(51));
@@ -1107,6 +1677,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "shared-cli"))]
     fn saved_port_defaults_to_7979_and_rejects_invalid_config() {
         let base = std::env::temp_dir().join(format!(
             "c2c-owned-port-{}-{}",
@@ -1120,7 +1691,7 @@ mod tests {
         };
         fs::create_dir_all(root.home.join(".config")).unwrap();
         assert_eq!(configured_port(&root).unwrap(), 7979);
-        persist_port(&root, 18181).unwrap();
+        fs::write(port_file(&root), "18181").unwrap();
         assert_eq!(configured_port(&root).unwrap(), 18181);
         assert!(persist_port(&root, 0).is_err());
         fs::write(port_file(&root), "65536").unwrap();
@@ -1155,6 +1726,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "shared-cli"))]
     fn owned_quick_tunnel_requires_exact_origin_log_path_and_binary() {
         let temp = std::env::temp_dir().join(format!("c2c-owned-quick-fixture-{}", std::process::id()));
         let workspace = temp.join("workspace");
@@ -1183,6 +1755,10 @@ mod tests {
             "publicUrl": "https://safety-test.trycloudflare.com",
             "tunnelLogPath": tunnel_log.to_string_lossy().to_string()
         });
+        assert!(expected_record(&root, &record));
+        fs::create_dir_all(root.home.join(".config")).unwrap();
+        fs::write(port_file(&root), "18181").unwrap();
+        assert_eq!(configured_port(&root).unwrap(), 18181);
         assert!(expected_record(&root, &record));
         record["publicUrl"] = serde_json::json!("https://localhost");
         assert!(!expected_record(&root, &record));
@@ -1216,7 +1792,7 @@ mod tests {
     #[test]
     fn default_port_is_7979_without_claiming_unknown_processes() {
         assert_eq!(DEFAULT_PORT, 7979);
-        assert_eq!(INSTANCE, "tauri-preview-v1");
+        assert_eq!(INSTANCE, if SHARED_CLI { "default" } else { "tauri-preview-v1" });
     }
 
     #[test]
@@ -1244,7 +1820,7 @@ mod tests {
         let manifest_path = bundle.join("manifest.json");
         let base = serde_json::json!({
             "version": 1, "kind": MANIFEST_KIND,
-            "instance": INSTANCE, "tunnel": "quick-ready",
+            "instance": PREVIEW_INSTANCE, "tunnel": "quick-ready",
             "nodeSha256": sha256_file(&node).unwrap(),
             "cliSha256": sha256_file(&cli).unwrap(),
             "cloudflaredSha256": sha256_file(&tunnel).unwrap()
@@ -1281,7 +1857,7 @@ mod tests {
         fs::write(&node, b"test-node").unwrap();
         fs::write(&cli, b"test-cli").unwrap();
         fs::write(&manifest, serde_json::json!({
-            "version": 1, "kind": MANIFEST_KIND, "instance": INSTANCE,
+            "version": 1, "kind": MANIFEST_KIND, "instance": PREVIEW_INSTANCE,
             "tunnel": "none", "nodeSha256": sha256_file(&node).unwrap(),
             "cliSha256": sha256_file(&cli).unwrap()
         }).to_string()).unwrap();

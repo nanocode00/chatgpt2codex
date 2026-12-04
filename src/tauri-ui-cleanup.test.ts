@@ -13,7 +13,7 @@ const headings: Array<[string, string]> = [
   ["ProfilesScreen", "실행 환경"],
   ["ConnectionsSecurityScreen", "연결"],
   ["JobsScreen", "작업"],
-  ["DiagnosticsScreen", "진단·복구"],
+  ["DiagnosticsScreen", "진단·로그"],
   ["SettingsScreen", "설정"],
 ];
 
@@ -27,7 +27,7 @@ describe("Tauri compact window and consistent navigation polish", () => {
     expect(app).not.toContain('className="mini-runtime"');
     expect(app).not.toContain('>RUNTIME</div>');
     expect(app).not.toContain('className="mini-security"');
-    expect(app).toContain('name: "connections", label: "연결"');
+    expect(app).toMatch(/name: "overview"[^\n]+\n\s*\{ name: "connections", label: "연결"/);
   });
 
   it("reports actual owned MCP status, not mere presence of the native app", () => {
@@ -53,14 +53,14 @@ describe("Tauri compact window and consistent navigation polish", () => {
     }
   });
 
-  it("starts every screen with its exact menu title and one concise description", () => {
+  it("starts every screen with its exact menu title", () => {
     for (const [component, title] of headings) {
       const source = read("desktop/src/" + component + ".tsx");
       expect(source).toContain("screen-heading");
       expect(source).toContain("<h1>" + title + "</h1>");
       expect(source).not.toMatch(/className="(?:dash|projects|profiles|connections|jobs|diag)-eyebrow"/);
     }
-    expect(app).toContain('<header className="screen-heading"><div><h1>CLI</h1><p>');
+    expect(app).toContain('<header className="screen-heading"><div><h1>CLI</h1>');
     expect(styles).toContain(".screen-heading.screen-heading h1");
     expect(styles).toContain(".screen-heading.screen-heading p");
   });
@@ -74,7 +74,7 @@ describe("Tauri compact window and consistent navigation polish", () => {
     expect(jobs).not.toContain('className="jobs-boundary"');
     expect(jobs).toContain("에이전트를 실행하거나 중지하지 않습니다");
     expect(diagnostics).not.toContain('className="diag-footer"');
-    expect(diagnostics).toContain("강제 잠금 해제");
+    expect(diagnostics).toContain("서버 프로세스");
   });
 
   it("removes decorative English labels and duplicate page footers without losing action confirmation", () => {

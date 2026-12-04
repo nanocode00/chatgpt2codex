@@ -3,15 +3,16 @@ import { readFileSync } from "node:fs";
 import { displayProjectPath, filterProjects, parseProjectDetails } from "../desktop/src/project-details";
 
 describe("Tauri unified projects screen", () => {
-  it("keeps exactly three project rows visible and scrolls additional items", () => {
+  it("keeps the project list scrollable with room to stretch alongside details", () => {
     const css = readFileSync("desktop/src/projects.css", "utf8");
     const screen = readFileSync("desktop/src/ProjectsScreen.tsx", "utf8");
-    expect(css).toContain(".projects-entries{display:flex;flex-direction:column;gap:5px;height:202px;min-height:202px;max-height:202px");
-    expect(css).toContain(".projects-entry{width:100%;min-width:0;min-height:64px;max-height:64px;flex:0 0 64px");
+    expect(css).toMatch(/\.projects-entries\{[^}]*flex:1 1 202px[^}]*overflow-y:auto/);
+    expect(readFileSync("desktop/src/controls.css", "utf8")).toContain(":is(.projects-entry,.profiles-item,.jobs-entry) {");
+    expect(readFileSync("desktop/src/controls.css", "utf8")).toContain("flex: 0 0 64px;");
     expect(css).toContain("overflow-y:auto");
     expect(css).toContain("scrollbar-gutter:stable");
     expect(css).toContain(".projects-layout{display:grid;");
-    expect(css).toContain("align-items:start;");
+    expect(css).not.toMatch(/\.projects-layout\{[^}]*align-items:start/);
     expect(css).not.toContain(".projects-entries{max-height:375px}");
     expect(screen).toContain('role="region" aria-label="프로젝트 목록 스크롤 영역" tabIndex={0}');
   });
@@ -22,7 +23,7 @@ describe("Tauri unified projects screen", () => {
     expect(css).toContain("*::-webkit-scrollbar-track");
     expect(css).toContain("*::-webkit-scrollbar-thumb:hover");
     expect(css).toContain("scrollbar-width:thin");
-    expect(css).toContain("scrollbar-color:#626262 #222");
+    expect(css).toContain("scrollbar-color:light-dark(#858d99, #626262) light-dark(#edf0f3, #222)");
     expect(css).toContain("@media(forced-colors:active)");
   });
 

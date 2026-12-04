@@ -43,10 +43,11 @@ describe("Tauri-owned connection and security screen", () => {
     expect(source).not.toContain('inspectInstalledCli("default")');
   });
 
-  it("does not expose token text or pretend to change Cloudflare live", () => {
+  it("uses the live Cloudflare toggle without exposing token text", () => {
     const screen = readFileSync("desktop/src/ConnectionsSecurityScreen.tsx", "utf8");
-    expect(screen).toContain('const canToggle = available && !runtimeBusy && owned?.tunnelCapable === true && !running');
+    expect(screen).toContain('const canToggle = available && !runtimeBusy && (exposed || owned?.tunnelCapable === true)');
     expect(screen).toContain('disabled={!canToggle}');
+    expect(screen).toContain("onTogglePublic(running ? !exposed : !publicPreferred)");
     expect(screen).toContain('aria-checked={running ? exposed : publicPreferred}');
     expect(screen).toContain('onManagedAction(startAction(publicPreferred))');
     expect(screen).toContain('onManagedAction("rotate-token")');
@@ -58,24 +59,24 @@ describe("Tauri-owned connection and security screen", () => {
     expect(screen).toContain("workspace_list_projects");
   });
 
-  it("puts Connections fourth and removes obsolete Management navigation and route", () => {
+  it("puts Connections second and removes obsolete Management navigation and route", () => {
     const app = readFileSync("desktop/src/App.tsx", "utf8");
     const first = app.indexOf('  { name: "overview", label: "대시보드"');
     const projects = app.indexOf('  { name: "projects", label: "프로젝트"');
     const profiles = app.indexOf('  { name: "profiles", label: "실행 환경"');
     const connections = app.indexOf('  { name: "connections", label: "연결"');
     const jobs = app.indexOf('  { name: "jobs", label: "작업"');
-    expect(first).toBeLessThan(projects);
+    expect(first).toBeLessThan(connections);
+    expect(connections).toBeLessThan(projects);
     expect(projects).toBeLessThan(profiles);
-    expect(profiles).toBeLessThan(connections);
-    expect(connections).toBeLessThan(jobs);
+    expect(profiles).toBeLessThan(jobs);
     expect(app).not.toContain('  { name: "manage",');
     expect(app).not.toContain('screen === "manage" && <>');
-    expect(app).toContain('onNavigate={to => setScreen(to === "manage" ? "connections" : to)}');
+    expect(app).toContain('onNavigate={setScreen}');
     expect(app).toContain('onManageRuntime={() => setScreen("connections")}');
     const settings = readFileSync("desktop/src/SettingsScreen.tsx", "utf8");
     expect(settings).toContain("창 및 종료");
-    expect(settings).toContain("MCP 서버·터널 종료");
+    expect(settings).toContain("서버와 앱 종료");
     expect(settings).toContain("트레이로 숨기기");
   });
 
@@ -90,7 +91,7 @@ describe("Tauri-owned connection and security screen", () => {
     expect(screen).toContain('type="password"');
     expect(screen).toContain("tokenCopyAvailable");
     expect(screen).toContain("onRegisterToken(knownToken)");
-    expect(screen).toContain("connections-guidance");
+    expect(screen).toContain("사용 후 클립보드를 정리하세요.");
     expect(screen).not.toContain("tokenGuidanceOpen");
     expect(app).toContain("await copyOwnedOwnerToken(); setOwnedToken(null);");
     expect(app).toContain("registerOwnedOwnerToken(candidate)");
@@ -108,11 +109,11 @@ describe("Tauri-owned connection and security screen", () => {
   it("uses a bounded longer Tauri cold-start probe and verifies PID ownership on timeout", () => {
     const cli = readFileSync("src/cli.ts", "utf8");
     const rust = readFileSync("desktop/src-tauri/src/managed_cli.rs", "utf8");
-    expect(cli).toContain('options.instance === "tauri-preview-v1" ? 200 : 40');
+    expect(cli).toContain('const attempts = windowsStartup ? 200 : 40');
     expect(cli).toContain('record?.pid === serverPid');
     expect(cli).toContain("runtimeProcessMatchesRecord(record)");
     expect(cli).toContain("(!expectedRecord || await expectedRecord())");
-    expect(cli).toContain('options.instance === "tauri-preview-v1" ? 20_000 : undefined');
+    expect(cli).toContain('windowsStartup ? 20_000 : undefined');
     expect(cli).toContain("(await readRuntimeInstance(stateDir, options.instance))?.pid === serverPid");
     expect(cli).toContain("runtimeTunnelMatchesRecord(candidate)");
     expect(cli).toContain("!isProcessAlive(serverPid)");
@@ -134,7 +135,7 @@ describe("Tauri-owned connection and security screen", () => {
     expect(screen).toContain('onManagedAction("rotate-token")');
     expect(css).toContain("grid-template-columns:repeat(3,minmax(0,1fr))");
     expect(css).toContain("grid-template-columns:repeat(3,minmax(0,1fr))");
-    expect(css).toContain(".connections-button:disabled");
+    expect(readFileSync("desktop/src/controls.css", "utf8")).toContain(".connections-button,.diag-button,.secondary-btn,.dash-primary,.dash-card-button):disabled");
   });
 
   it("uses a styled guarded rotation dialog instead of browser prompt", () => {
@@ -151,17 +152,13 @@ describe("Tauri-owned connection and security screen", () => {
     expect(dialog).toContain('disabled={!canConfirm}');
     expect(dialog).toContain('기존 OAuth 승인이 모두 무효화됩니다.');
     expect(dialog).toContain("onCancel()");
-    expect(screen).toContain("const [securityExpanded, setSecurityExpanded] = useState(false)");
-    expect(screen).toContain("aria-expanded={securityExpanded}");
-    expect(screen).toContain("securityExpanded &&");
-    expect(screen).toContain("재발급 시 기존 OAuth 승인이 무효화되며");
   });
 
   it("preserves a responsive neutral design and avoids inline copy-confirmation text", () => {
     const css = readFileSync("desktop/src/connections.css", "utf8");
     expect(css).toContain("container-type:inline-size");
     expect(css).toContain("@container connections");
-    expect(css).toContain(".connections-button.primary");
+    expect(readFileSync("desktop/src/controls.css", "utf8")).toContain(".connections-button,.diag-button,.secondary-btn,.dash-primary,.dash-card-button):is(.primary,.dash-primary)");
     expect(css).toContain(".connections-switch:disabled");
     const screen = readFileSync("desktop/src/ConnectionsSecurityScreen.tsx", "utf8");
     expect(screen).toContain('onNotify("Tauri 전용 로컬 MCP 주소를 복사했습니다.")');

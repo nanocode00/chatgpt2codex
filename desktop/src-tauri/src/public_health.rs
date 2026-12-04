@@ -1,6 +1,6 @@
 use serde::Serialize;
-use std::io::Read;
-use std::time::Duration;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli_health::{inspect_local_cli, valid_instance};
 use crate::managed_cli;
@@ -70,18 +70,60 @@ fn inspect_public_tunnel(instance: String) -> PublicTunnelHealth {
     let Some(connector) = cli.public_connector else {
         return snapshot("unavailable", None, "CLI에 공개 HTTPS 커넥터 주소가 기록되지 않았습니다.");
     };
-    probe_quick_tunnel(connector)
+    probe_quick_tunnel(connector).0
 }
 
 /// Probe only a fully validated Cloudflare Quick Tunnel hostname. No
 /// redirects, no user-supplied URL, no token and no internal network access.
-fn probe_quick_tunnel(connector: String) -> PublicTunnelHealth {
+fn public_diagnostic_directory() -> Option<std::path::PathBuf> {
+    Some(crate::managed_cli::runtime_home().ok()?.join(".local/share/chatgpt2codex/logs"))
+}
+
+#[tauri::command]
+pub async fn read_owned_public_diagnostics() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let directory = public_diagnostic_directory().ok_or("로그 위치를 확인할 수 없습니다.")?;
+        let mut file = match std::fs::File::open(directory.join(format!("{}.public-start.log", crate::managed_cli::INSTANCE))) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(_) => return Err("공개 연결 로그를 읽지 못했습니다.".into()),
+        };
+        let start = file.metadata().map_err(|_| "로그 크기를 확인하지 못했습니다.")?.len().saturating_sub(16_384);
+        file.seek(SeekFrom::Start(start)).map_err(|_| "공개 연결 로그 위치를 확인하지 못했습니다.")?;
+        let mut bytes = Vec::new();
+        file.take(16_384).read_to_end(&mut bytes).map_err(|_| "공개 연결 로그를 읽지 못했습니다.")?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<_> = text.lines().rev().filter(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            matches!(fields.as_slice(), [time, event, result, elapsed]
+                if time.strip_prefix("unix_ms=").is_some_and(|v| v.parse::<u64>().is_ok())
+                && matches!(*event, "event=start-public" | "event=stop" | "event=restart" | "event=https_probe")
+                && result.strip_prefix("result=").is_some_and(|v| !v.is_empty() && v.len() < 40
+                    && v.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+                && elapsed.strip_prefix("elapsed_ms=").is_some_and(|v| v.parse::<u64>().is_ok()))
+        }).take(80).collect();
+        lines.reverse();
+        Ok(lines.join("\n"))
+    }).await.map_err(|_| "공개 연결 로그 조회 작업이 중단됐습니다.".to_string())?
+}
+
+pub(crate) fn log_public_diagnostic(event: &str, outcome: &str, started: Instant) {
+    let Some(directory) = public_diagnostic_directory() else { return };
+    if std::fs::create_dir_all(&directory).is_err() { return; }
+    let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true)
+        .open(directory.join(format!("{}.public-start.log", crate::managed_cli::INSTANCE))) else { return };
+    let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+    let record = format!("unix_ms={epoch_ms} event={event} result={outcome} elapsed_ms={}\n", started.elapsed().as_millis());
+    let _ = log.write_all(record.as_bytes());
+}
+
+fn probe_quick_tunnel(connector: String) -> (PublicTunnelHealth, String) {
     let Some(health_url) = quick_tunnel_health_url(&connector) else {
-        return snapshot(
+        return (snapshot(
             "unsupported",
             Some(connector),
             "이 버전은 Quick Tunnel만 직접 검사합니다. 고정 도메인/기타 주소는 외부 검증 전까지 미확인으로 표시합니다.",
-        );
+        ), "unsupported".into());
     };
 
     // Native Rust HTTPS request. No Owner Token, no redirects, and no
@@ -104,35 +146,64 @@ fn probe_quick_tunnel(connector: String) -> PublicTunnelHealth {
                 .read_to_end(&mut bytes)
                 .is_ok();
             if length_ok && valid_health_response(status, &bytes) {
-                snapshot("online", Some(connector), "외부 HTTPS Health가 C2C 서버임을 확인했습니다.")
+                (snapshot("online", Some(connector), "외부 HTTPS Health가 C2C 서버임을 확인했습니다."), "online".into())
             } else {
-                snapshot("offline", Some(connector), "공개 주소가 올바른 C2C Health 응답을 반환하지 않습니다.")
+                (snapshot("offline", Some(connector), "공개 주소가 올바른 C2C Health 응답을 반환하지 않습니다."),
+                    if length_ok { format!("invalid_health_http_{status}") } else { "body_read_failed".into() })
             }
         }
-        Err(ureq::Error::Status(_, _)) => snapshot(
+        Err(ureq::Error::Status(status, _)) => (snapshot(
             "offline",
             Some(connector),
             "공개 주소가 오류 HTTP 상태를 반환했습니다. Quick Tunnel 주소를 확인하세요.",
-        ),
-        Err(_) => snapshot(
+        ), format!("http_{status}")),
+        Err(ureq::Error::Transport(error)) => (snapshot(
             "offline",
             Some(connector),
             "공개 주소에 접근할 수 없습니다. 절전 복귀 후 터널 종료 또는 DNS 주소 만료 가능성이 있습니다.",
-        ),
+        ), format!("transport_{:?}", error.kind())),
     }
 }
 
 fn inspect_owned_public_tunnel() -> PublicTunnelHealth {
-    match managed_cli::owned_public_connector() {
-        Ok(Some(connector)) => probe_quick_tunnel(connector),
-        Ok(None) => snapshot(
+    let started = Instant::now();
+    let (health, outcome): (PublicTunnelHealth, String) = match managed_cli::owned_public_connector() {
+        Ok(Some(connector)) if quick_tunnel_health_url(&connector).is_some() || managed_cli::owned_named_connector(&connector) => {
+            let outcome = match managed_cli::owned_quick_tunnel_health() {
+                Ok(value) if connector.strip_suffix("/mcp").is_some_and(|origin|
+                    value["endpoint"].as_str() == Some(format!("{origin}/healthz").as_str())) =>
+                    match value["quickHealth"].as_str() {
+                        Some("online") => "online",
+                        Some("dns_local") => "dns_local",
+                        Some("dns_pending") => "dns_pending",
+                        Some("dns_unavailable") => "dns_unavailable",
+                        Some("https_failed") => "https_failed",
+                        _ => "no_result",
+                    },
+                _ => "no_result",
+            };
+            let (state, details) = match outcome {
+                "online" => ("online", "외부 HTTPS Health가 C2C 서버임을 확인했습니다."),
+                "dns_local" => ("offline", "이 PC의 DNS에서 아직 공개 주소를 찾지 못했습니다."),
+                "dns_pending" => ("offline", "공개 주소가 아직 DNS에서 조회되지 않습니다."),
+                "dns_unavailable" => ("offline", "공개 주소의 DNS 조회에 실패했습니다."),
+                "https_failed" => ("offline", "공개 HTTPS 확인에 실패했습니다."),
+                _ => ("unavailable", "CLI에서 공개 연결 확인 결과를 받지 못했습니다."),
+            };
+            (snapshot(state, Some(connector), details), outcome.into())
+        }
+        Ok(Some(connector)) => (snapshot("unsupported", Some(connector),
+            "Quick Tunnel 주소만 확인할 수 있습니다."), "unsupported".into()),
+        Ok(None) => (snapshot(
             "unavailable", None,
             "Tauri 전용 공개 MCP가 실행 중이지 않습니다. 관리 화면에서 공개 MCP를 먼저 시작하세요.",
-        ),
-        Err(error) => snapshot(
+        ), "no_connector".into()),
+        Err(error) => (snapshot(
             "unavailable", None, &format!("Tauri 전용 인스턴스를 검증하지 못했습니다: {error}"),
-        ),
-    }
+        ), "ownership_check_failed".into()),
+    };
+    log_public_diagnostic("https_probe", &outcome, started);
+    health
 }
 
 /// Separate from legacy default: no remote input, no legacy credentials,

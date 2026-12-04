@@ -116,8 +116,9 @@ describe("Tauri unified execution profiles", () => {
     expect(screen).toContain('selected?.kind === profile.kind && selected?.alias === profile.alias');
     expect(screen).not.toContain('profiles-kind-nav');
     expect(screen).not.toContain('role="tablist"');
-    expect(css).toContain('.profiles-stats>button.active');
-    expect(css).toContain('.profiles-stats>button:focus-visible');
+    const controls = readFileSync('desktop/src/controls.css', 'utf8');
+    expect(controls).toContain(':where(.profiles-stats, .jobs-stats) > button.active');
+    expect(controls).toContain(':where(.profiles-stats, .jobs-stats) > button:focus-visible');
     expect(css).not.toContain('.profiles-kind-nav');
   });
 
@@ -136,13 +137,16 @@ describe("Tauri unified execution profiles", () => {
     expect(screen).toContain('onClick={() => beginEditor("docker")}');
     expect(screen).toMatch(/className="profiles-button primary"[\s\S]*?beginEditor\("python"\)/);
     expect(screen).toMatch(/className="profiles-button primary"[\s\S]*?beginEditor\("docker"\)/);
-    expect(screen).toContain('setFilter(filterAfterProfileAdd(filter, kind))');
+    const openingEditor = screen.slice(screen.indexOf('function beginEditor'), screen.indexOf('function setField'));
+    expect(openingEditor).not.toContain('setFilter(');
+    expect(openingEditor).not.toContain('setQuery(');
     expect(screen).toContain('setFilter(filterAfterProfileAdd(filter, editorKind))');
     expect(screen).toContain('setEditorKind(kind)');
     expect(screen).toContain('const operation: OwnedCliParityOperation = editorKind === "python" ?');
     expect(screen).toContain('selectedKind === "python" ? "실행 파일 검사" : "설정 확인"');
     expect(screen).toContain('selected.kind === "python" ?');
-    expect(screen).toContain('readOnly={editingExisting}');
+    expect(screen).toContain('profiles-editing-name');
+    expect(screen).toContain('<strong>{form.alias}</strong>');
   });
 
   it("keeps independent CLI mutations and no bulk removal or combined registration", () => {
@@ -158,10 +162,10 @@ describe("Tauri unified execution profiles", () => {
     expect(rust).not.toContain('"profile-add-both" =>');
   });
 
-  it("keeps the execution environment list to 3 rows and marks Docker checks honestly", () => {
+  it("keeps the execution environment list scrollable and marks Docker checks honestly", () => {
     const css = readFileSync("desktop/src/profiles.css", "utf8");
     const screen = readFileSync("desktop/src/ProfilesScreen.tsx", "utf8");
-    expect(css).toContain(".profiles-items{height:202px;min-height:202px;max-height:202px");
+    expect(css).toMatch(/\.profiles-items\{[^}]*flex:1 1 202px[^}]*overflow-y:auto/);
     expect(css).toContain("scrollbar-gutter:stable");
     expect(css).toContain("@container profiles");
     expect(screen).toContain("데몬·컨테이너 미검사");

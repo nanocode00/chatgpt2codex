@@ -153,3 +153,20 @@ mod tests {
         assert!(suggested_id(&"x".repeat(300)).len() <= 60);
     }
 }
+
+#[tauri::command]
+pub async fn pick_python_executable(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            use tauri_plugin_dialog::DialogExt;
+            let selected = app.dialog().file().set_title("Python 실행 파일 선택")
+                .add_filter("Python 실행 파일", &["exe"]).blocking_pick_file();
+            selected.map(|path| path.into_path()
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|_| "선택한 파일 경로를 확인할 수 없습니다.".to_string())).transpose()
+        }).await.map_err(|_| "파일 선택 작업이 중단됐습니다.".to_string())?
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = app; Err("Windows 앱에서만 파일 선택을 지원합니다.".into()) }
+}

@@ -104,4 +104,22 @@ describe.skipIf(process.platform !== "win32")("Windows named-pipe reload roundtr
     await expect(requestWindowsReloadControl(temp, r)).rejects.toThrow("not acknowledged");
     expect(attempts).toBe(2);
   });
+
+  it("routes live public changes through the verified pipe without reloading", async () => {
+    temp = await fs.mkdtemp(path.join(os.tmpdir(), "c2c-win-public-"));
+    const r = record("public-test");
+    const operations: string[] = [];
+    close = await startWindowsReloadControl(temp, r, async () => {
+      operations.push("reload");
+    }, async request => {
+      operations.push(request.operation);
+    });
+    await requestWindowsReloadControl(temp, r, { operation: "public-enable", hostname: "connect.example.com" });
+    await requestWindowsReloadControl(temp, r, { operation: "public-disable" });
+    expect(operations).toEqual(["public-enable", "public-disable"]);
+    await expect(requestWindowsReloadControl(temp, r, {
+      operation: "public-enable", hostname: "https://connect.example.com/path",
+    })).rejects.toThrow("not acknowledged");
+    expect(operations).toHaveLength(2);
+  });
 });
